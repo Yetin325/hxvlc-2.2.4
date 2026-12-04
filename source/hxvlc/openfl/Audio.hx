@@ -164,7 +164,7 @@ class Audio extends openfl.events.EventDispatcher
 	#if lime_openal
 	/** The number of buffers used for the buffer pool. */
 	@:noCompletion
-	private static final MAX_AUDIO_BUFFER_COUNT:Int = DefineMacro.getInt('HXVLC_MAX_AUDIO_BUFFER_COUNT', 255);
+	private static final MAX_AUDIO_BUFFER_COUNT:Int = DefineMacro.getInt('HXVLC_MAX_AUDIO_BUFFER_COUNT', 64);
 
 	@:noCompletion
 	private static final MIN_START_QUEUED_BUFFERS:Int = DefineMacro.getInt('HXVLC_MIN_START_QUEUED_BUFFERS', 3);
@@ -349,6 +349,9 @@ class Audio extends openfl.events.EventDispatcher
 	private var alBufferPool:Null<Array<ALBuffer>>;
 
 	@:noCompletion
+	private var alQueuedBuffers:Null<Array<ALBuffer>>;
+
+	@:noCompletion
 	private var alSamples:Null<BytesData>;
 
 	@:noCompletion
@@ -369,9 +372,10 @@ class Audio extends openfl.events.EventDispatcher
 		super();
 
 		while (Handle.loading)
-			Sys.sleep(0.05);
+			Sys.sleep(0.01);
 
-		Handle.init();
+		if (Handle.instance == null)
+			Handle.init();
 
 		if (Application.current != null)
 			Application.current.onExit.add(onExit);
@@ -593,8 +597,12 @@ class Audio extends openfl.events.EventDispatcher
 			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
 				AL.sourceStop(alSource);
 
-			for (alBuffer in AL.sourceUnqueueBuffers(alSource, AL.getSourcei(alSource, AL.BUFFERS_QUEUED)))
-				AL.deleteBuffer(alBuffer);
+			final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
+			if (queued > 0)
+			{
+				for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
+					AL.deleteBuffer(alBuffer);
+			}
 
 			AL.deleteSource(alSource);
 			alSource = null;
@@ -605,6 +613,8 @@ class Audio extends openfl.events.EventDispatcher
 			AL.deleteBuffers(alBufferPool);
 			alBufferPool = null;
 		}
+
+		alQueuedBuffers = null;
 
 		alMutex.release();
 		#end
@@ -782,6 +792,9 @@ class Audio extends openfl.events.EventDispatcher
 								alBufferPool.push(alBuffer);
 						}
 					}
+
+					if (alQueuedBuffers != null)
+						alQueuedBuffers.resize(0);
 				}
 			}
 			catch (e:Dynamic) {}
@@ -953,8 +966,12 @@ class Audio extends openfl.events.EventDispatcher
 				if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
 					AL.sourceStop(alSource);
 
-				for (alBuffer in AL.sourceUnqueueBuffers(alSource, AL.getSourcei(alSource, AL.BUFFERS_QUEUED)))
-					AL.deleteBuffer(alBuffer);
+				final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
+				if (queued > 0)
+				{
+					for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
+						AL.deleteBuffer(alBuffer);
+				}
 
 				AL.deleteSource(alSource);
 				alSource = null;
@@ -965,6 +982,8 @@ class Audio extends openfl.events.EventDispatcher
 				AL.deleteBuffers(alBufferPool);
 				alBufferPool = null;
 			}
+
+			alQueuedBuffers = null;
 		}
 
 		alMutex.release();
@@ -1297,7 +1316,7 @@ class Audio extends openfl.events.EventDispatcher
 		{
 			mediaInput.position = cast offset;
 
-			final result:Int = mediaInput.position >= mediaInput.length ? -1 : 0;
+			final result:Int = mediaInput.position > mediaInput.length ? -1 : 0;
 
 			mediaMutex.release();
 
@@ -1346,16 +1365,24 @@ class Audio extends openfl.events.EventDispatcher
 			}
 
 			alMutex.acquire();
-			if (_closing || alSource == null || alBufferPool == null)
+			if (_closing || alSource == null || alBufferPool == null || alQueuedBuffers == null)
 			{
 				alMutex.release();
 				return;
 			}
 
-			for (alBuffer in AL.sourceUnqueueBuffers(alSource, AL.getSourcei(alSource, AL.BUFFERS_PROCESSED)))
-				alBufferPool.push(alBuffer);
+			final processed:Int = AL.getSourcei(alSource, AL.BUFFERS_PROCESSED);
+			if (processed > 0)
+			{
+				for (alBuffer in AL.sourceUnqueueBuffers(alSource, processed))
+					alBufferPool.push(alBuffer);
 
-			final alBuffer:Null<ALBuffer> = alBufferPool.shift();
+				alQueuedBuffers.splice(0, processed);
+			}
+
+			var alBuffer:Null<ALBuffer> = alBufferPool.shift();
+			if (alBuffer == null)
+				alBuffer = AL.createBuffer();
 
 			if (alBuffer == null)
 			{
@@ -1372,6 +1399,7 @@ class Audio extends openfl.events.EventDispatcher
 			{
 				AL.bufferData(alBuffer, alFormat, UInt8Array.fromBytes(Bytes.ofData(alSamples)), alSamples.length * alFrameSize, alSampleRate);
 				AL.sourceQueueBuffer(alSource, alBuffer);
+				alQueuedBuffers.push(alBuffer);
 
 				if (!_closing && AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PLAYING)
 				{
@@ -1470,6 +1498,9 @@ class Audio extends openfl.events.EventDispatcher
 								alBufferPool.push(alBuffer);
 						}
 					}
+
+					if (alQueuedBuffers != null)
+						alQueuedBuffers.resize(0);
 				}
 			}
 			catch (e:Dynamic) {}
@@ -1770,6 +1801,9 @@ class Audio extends openfl.events.EventDispatcher
 
 		if (alBufferPool == null)
 			alBufferPool = AL.genBuffers(MAX_AUDIO_BUFFER_COUNT);
+
+		if (alQueuedBuffers == null)
+			alQueuedBuffers = [];
 		#end
 
 		LibVLC.audio_set_callbacks(mediaPlayer.raw, untyped __cpp__('audio_play'), untyped __cpp__('audio_pause'), untyped __cpp__('audio_resume'),

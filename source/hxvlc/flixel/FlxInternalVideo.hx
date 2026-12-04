@@ -34,6 +34,8 @@ class FlxInternalVideo extends Video
 	{
 		super(smoothing);
 
+		onVolumeChange(#if FLX_SOUND_SYSTEM (FlxG.sound.muted ? 0 : 1) * FlxG.sound.volume #else 1 #end);
+
 		onOpening.add(function():Void
 		{
 			role = LibVLC_Role_Game;
@@ -199,7 +201,7 @@ class FlxInternalVideo extends Video
 	@:noCompletion
 	private function onVolumeChange(vol:Float):Void
 	{
-		final currentVolume:Int = Math.floor((vol * DefineMacro.getFloat('HXVLC_FLIXEL_VOLUME_MULTIPLIER', 125)) * volumeAdjust);
+		final currentVolume:Single = Math.abs(vol * DefineMacro.getFloat('HXVLC_FLIXEL_VOLUME_MULTIPLIER', 1.0) * volumeAdjust);
 
 		if (volume != currentVolume)
 			volume = currentVolume;
@@ -208,9 +210,11 @@ class FlxInternalVideo extends Video
 	@:noCompletion
 	private function set_volumeAdjust(value:Float):Float
 	{
+		volumeAdjust = value;
+
 		onVolumeChange(#if FLX_SOUND_SYSTEM (FlxG.sound.muted ? 0 : 1) * FlxG.sound.volume #else 1 #end);
 
-		return volumeAdjust = value;
+		return volumeAdjust;
 	}
 }
 #end

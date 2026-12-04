@@ -47,6 +47,7 @@ import lime.media.openal.ALSource;
 
 /** This class is a video player that uses LibVLC for seamless integration with OpenFL display objects. */
 @:access(openfl.display.BitmapData)
+@:cppFileCode('#include <cstring>')
 @:cppNamespaceCode('
 static int media_open(void *opaque, void **datap, uint64_t *sizep)
 {
@@ -130,6 +131,17 @@ static unsigned video_format_setup(void **opaque, char *chroma, unsigned *width,
 {
 	if (opaque && (*opaque))
 	{
+		if (chroma && (
+			std::memcmp(chroma, "DX11", 4) == 0 ||
+			std::memcmp(chroma, "DXA9", 4) == 0 ||
+			std::memcmp(chroma, "D3D9", 4) == 0 ||
+			std::memcmp(chroma, "ANOP", 4) == 0 ||
+			std::memcmp(chroma, "CVPX", 4) == 0 ||
+			std::memcmp(chroma, "VAOP", 4) == 0 ||
+			std::memcmp(chroma, "VDPA", 4) == 0 ||
+			std::memcmp(chroma, "MMAL", 4) == 0))
+			return 0;
+
 		hx::NativeAttach nativeAttach;
 
 		int pictureBuffers = reinterpret_cast<Video_obj *>(*opaque)->videoFormatSetup(chroma, width, height, pitches, lines);
@@ -218,7 +230,7 @@ class Video extends openfl.display.Bitmap
 	#if lime_openal
 	/** The number of buffers used for the buffer pool. */
 	@:noCompletion
-	private static final MAX_AUDIO_BUFFER_COUNT:Int = DefineMacro.getInt('HXVLC_MAX_AUDIO_BUFFER_COUNT', 255);
+	private static final MAX_AUDIO_BUFFER_COUNT:Int = DefineMacro.getInt('HXVLC_MAX_AUDIO_BUFFER_COUNT', 64);
 	#end
 
 	/**
@@ -374,6 +386,9 @@ class Video extends openfl.display.Bitmap
 	/** Event triggered when the media format setup is initialized. */
 	public var onFormatSetup(default, null):Event<Void->Void> = new Event<Void->Void>();
 
+	/** Alias for `onFormatSetup` (upstream hxvlc 2.3+ API compatibility). */
+	public var onVideoFormatSetup(get, never):Event<Void->Void>;
+
 	/** Event triggered when the media is being rendered. */
 	public var onDisplay(default, null):Event<Void->Void> = new Event<Void->Void>();
 
@@ -420,6 +435,15 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	private var texturePlanes:Null<BytesData>;
 
+	@:noCompletion
+	private var texturePlanesBytes:Null<Bytes>;
+
+	@:noCompletion
+	private var texturePlanesArray:Null<UInt8Array>;
+
+	@:noCompletion
+	private var videoFramePending:Bool = false;
+
 	#if lime_openal
 	@:noCompletion
 	private var alUseEXTFLOAT32:Null<Bool>;
@@ -434,6 +458,9 @@ class Video extends openfl.display.Bitmap
 	private var alBufferPool:Null<Array<ALBuffer>>;
 
 	@:noCompletion
+	private var alQueuedBuffers:Null<Array<ALBuffer>>;
+
+	@:noCompletion
 	private var alSamples:Null<BytesData>;
 
 	@:noCompletion
@@ -444,6 +471,9 @@ class Video extends openfl.display.Bitmap
 
 	@:noCompletion
 	private var alFrameSize:UInt32 = 0;
+
+	@:noCompletion
+	private var _pendingVolume:Single = 1.0;
 	#end
 
 	/**
@@ -453,12 +483,13 @@ class Video extends openfl.display.Bitmap
 	 */
 	public function new(smoothing:Bool = true):Void
 	{
-		super(null, AUTO, smoothing);
+		super(null, NEVER, smoothing);
 
 		while (Handle.loading)
-			Sys.sleep(0.05);
+			Sys.sleep(0.01);
 
-		Handle.init();
+		if (Handle.instance == null)
+			Handle.init();
 	}
 
 	@:noCompletion
@@ -522,6 +553,26 @@ class Video extends openfl.display.Bitmap
 
 		lifecycleMutex.release();
 		return result;
+	}
+
+	/**
+	 * Precaches media from the specified location by opening and immediately pausing it
+	 * so subsequent playback begins with minimal latency.
+	 * 
+	 * @param location The location of the media file or stream.
+	 * @param options Additional options to configure the media.
+	 * @return `true` if the media was loaded and started successfully, `false` otherwise.
+	 */
+	public function precache(location:hxvlc.util.Location, ?options:Array<String>):Bool
+	{
+		if (load(location, options) && play())
+		{
+			pause();
+
+			return true;
+		}
+
+		return false;
 	}
 
 	@:noCompletion
@@ -773,6 +824,8 @@ class Video extends openfl.display.Bitmap
 	/** Stops playback. */
 	public function stop():Void
 	{
+		videoFramePending = false;
+
 		if (mediaPlayer != null)
 			LibVLC.media_player_stop(mediaPlayer.raw);
 	}
@@ -903,10 +956,12 @@ class Video extends openfl.display.Bitmap
 
 		if (mediaPlayer != null)
 		{
+			LibVLC.media_player_stop(mediaPlayer.raw);
+			LibVLC.video_set_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL, untyped NULL, untyped NULL);
+			LibVLC.video_set_format_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL);
 			LibVLC.audio_set_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL, untyped NULL, untyped NULL, untyped NULL, untyped NULL);
 			LibVLC.audio_set_volume_callback(mediaPlayer.raw, untyped NULL);
 			LibVLC.audio_set_format_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL);
-			LibVLC.media_player_stop(mediaPlayer.raw);
 			LibVLC.media_player_release(mediaPlayer.raw);
 			mediaPlayer = null;
 		}
@@ -930,9 +985,12 @@ class Video extends openfl.display.Bitmap
 				bitmapData.dispose();
 			}
 
+			videoFramePending = false;
 			textureWidth = 0;
 			textureHeight = 0;
 			texturePlanes = null;
+			texturePlanesBytes = null;
+			texturePlanesArray = null;
 		}
 
 		textureMutex.release();
@@ -946,8 +1004,12 @@ class Video extends openfl.display.Bitmap
 				if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
 					AL.sourceStop(alSource);
 
-				for (alBuffer in AL.sourceUnqueueBuffers(alSource, AL.getSourcei(alSource, AL.BUFFERS_QUEUED)))
-					AL.deleteBuffer(alBuffer);
+				final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
+				if (queued > 0)
+				{
+					for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
+						AL.deleteBuffer(alBuffer);
+				}
 
 				AL.deleteSource(alSource);
 				alSource = null;
@@ -958,6 +1020,8 @@ class Video extends openfl.display.Bitmap
 				AL.deleteBuffers(alBufferPool);
 				alBufferPool = null;
 			}
+
+			alQueuedBuffers = null;
 		}
 
 		alMutex.release();
@@ -1178,7 +1242,7 @@ class Video extends openfl.display.Bitmap
 	private function get_volume():Single
 	{
 		#if lime_openal
-		return alSource != null ? AL.getSourcef(alSource, AL.GAIN) : -1;
+		return alSource != null ? AL.getSourcef(alSource, AL.GAIN) : _pendingVolume;
 		#else
 		return -1;
 		#end
@@ -1188,8 +1252,10 @@ class Video extends openfl.display.Bitmap
 	private function set_volume(value:Single):Single
 	{
 		#if lime_openal
+		_pendingVolume = Math.abs(value);
+
 		if (alSource != null)
-			AL.sourcef(alSource, AL.GAIN, Math.abs(value));
+			AL.sourcef(alSource, AL.GAIN, _pendingVolume);
 		#end
 
 		return value;
@@ -1304,7 +1370,48 @@ class Video extends openfl.display.Bitmap
 	}
 
 	@:noCompletion
-	private override function __enterFrame(deltaTime:Float):Void {}
+	private function get_onVideoFormatSetup():Event<Void->Void>
+	{
+		return onFormatSetup;
+	}
+
+	@:noCompletion
+	private override function __enterFrame(deltaTime:Float):Void
+	{
+		if (videoFramePending)
+			uploadPendingFrame();
+	}
+
+	@:noCompletion
+	private function uploadPendingFrame():Void
+	{
+		if (!videoFramePending || !isValid())
+			return;
+
+		var dispatched:Bool = false;
+
+		textureMutex.acquire();
+
+		if (videoFramePending && bitmapData != null && texturePlanes != null && bitmapData.width == textureWidth && bitmapData.height == textureHeight)
+		{
+			videoFramePending = false;
+
+			if (bitmapData.__texture != null && texturePlanesArray != null)
+				cast(bitmapData.__texture, VideoTexture).uploadFromTypedArray(texturePlanesArray);
+			else if (bitmapData.image != null && texturePlanesBytes != null)
+				bitmapData.setPixels(bitmapData.rect, texturePlanesBytes);
+
+			if (__renderable)
+				__setRenderDirty();
+
+			dispatched = true;
+		}
+
+		textureMutex.release();
+
+		if (dispatched && isValid() && onDisplay != null)
+			onDisplay.dispatch();
+	}
 
 	@:noCompletion
 	private override function set_bitmapData(value:BitmapData):BitmapData
@@ -1365,7 +1472,7 @@ class Video extends openfl.display.Bitmap
 		{
 			mediaInput.position = cast offset;
 
-			final result:Int = mediaInput.position >= mediaInput.length ? -1 : 0;
+			final result:Int = mediaInput.position > mediaInput.length ? -1 : 0;
 
 			mediaMutex.release();
 
@@ -1406,33 +1513,15 @@ class Video extends openfl.display.Bitmap
 	@:unreflective
 	private function videoDisplay(picture:RawPointer<Void>):Void
 	{
+		if (_closing || _disposed)
+			return;
+
 		if (__renderable || forceRendering)
 		{
-			MainLoop.runInMainThread(function():Void
-			{
-				if (isValid() && texturePlanes != null)
-				{
-					textureMutex.acquire();
+			videoFramePending = true;
 
-					if (bitmapData != null)
-					{
-						final texturePlanesData:Bytes = Bytes.ofData(texturePlanes);
-
-						if (bitmapData.__texture != null)
-							cast(bitmapData.__texture, VideoTexture).uploadFromTypedArray(UInt8Array.fromBytes(texturePlanesData));
-						else if (bitmapData.image != null)
-							bitmapData.setPixels(bitmapData.rect, texturePlanesData);
-
-						if (__renderable)
-							__setRenderDirty();
-					}
-
-					if (onDisplay != null)
-						onDisplay.dispatch();
-
-					textureMutex.release();
-				}
-			});
+			if (stage == null)
+				MainLoop.runInMainThread(uploadPendingFrame);
 		}
 	}
 
@@ -1443,6 +1532,9 @@ class Video extends openfl.display.Bitmap
 	private function videoFormatSetup(chroma:CastCharStar, width:RawPointer<UInt32>, height:RawPointer<UInt32>, pitches:RawPointer<UInt32>,
 			lines:RawPointer<UInt32>):Int
 	{
+		if (_closing || _disposed)
+			return 0;
+
 		textureMutex.acquire();
 
 		Stdlib.nativeMemcpy(untyped chroma, untyped cpp.CastCharStar.fromString('RV32'), 4);
@@ -1467,7 +1559,13 @@ class Video extends openfl.display.Bitmap
 		if (texturePlanes == null)
 			texturePlanes = new BytesData();
 
-		texturePlanes.resize(textureWidth * textureHeight * 4);
+		final byteSize:Int = textureWidth * textureHeight * 4;
+		if (texturePlanes.length != byteSize)
+			texturePlanes.resize(byteSize);
+
+		texturePlanesBytes = Bytes.ofData(texturePlanes);
+		texturePlanesArray = UInt8Array.fromBytes(texturePlanesBytes);
+		videoFramePending = false;
 
 		pitches[0] = textureWidth * 4;
 		lines[0] = textureHeight;
@@ -1478,6 +1576,9 @@ class Video extends openfl.display.Bitmap
 		{
 			if (!isValid())
 				return;
+
+			var dispatchFormat:Bool = false;
+			var dispatchDisplay:Bool = false;
 
 			textureMutex.acquire();
 
@@ -1495,35 +1596,62 @@ class Video extends openfl.display.Bitmap
 					bitmapData.dispose();
 				}
 
-				bitmapData = new BitmapData(textureWidth, textureHeight, true, 0);
-
+				@:nullSafety(Off)
+				@:privateAccess
 				{
-					@:privateAccess
-					if (useTexture)
+					if (useTexture && Lib.current.stage != null && Lib.current.stage.context3D != null)
 					{
-						@:nullSafety(Off)
-						if (Lib.current.stage != null && Lib.current.stage.context3D != null)
+						final bmp:BitmapData = new BitmapData(0, 0, true, 0);
+						bmp.rect.setTo(0, 0, textureWidth, textureHeight);
+						bmp.__resize(textureWidth, textureHeight);
+						bmp.__texture = new VideoTexture(Lib.current.stage.context3D, bmp, false, texturePlanesArray);
+						bmp.__textureContext = bmp.__texture.__textureContext;
+						bmp.__surface = null;
+						bmp.__isValid = true;
+						bitmapData = bmp;
+
+						if (videoFramePending)
 						{
-							bitmapData.disposeImage();
+							videoFramePending = false;
 
-							{
-								bitmapData.__texture = new VideoTexture(Lib.current.stage.context3D, bitmapData);
-								bitmapData.__textureContext = bitmapData.__texture.__textureContext;
-								bitmapData.__surface = null;
-							}
+							if (__renderable)
+								__setRenderDirty();
 
-							bitmapData.image = null;
+							dispatchDisplay = true;
 						}
-						else
+					}
+					else
+					{
+						if (useTexture)
 							trace('Unable to utilize GPU texture, resorting to CPU-based image rendering.');
+
+						bitmapData = new BitmapData(textureWidth, textureHeight, true, 0);
+
+						if (videoFramePending && texturePlanesBytes != null)
+						{
+							if (bitmapData.image != null)
+								bitmapData.setPixels(bitmapData.rect, texturePlanesBytes);
+
+							videoFramePending = false;
+
+							if (__renderable)
+								__setRenderDirty();
+
+							dispatchDisplay = true;
+						}
 					}
 				}
 
-				if (onFormatSetup != null)
-					onFormatSetup.dispatch();
+				dispatchFormat = true;
 			}
 
 			textureMutex.release();
+
+			if (dispatchFormat && isValid() && onFormatSetup != null)
+				onFormatSetup.dispatch();
+
+			if (dispatchDisplay && isValid() && onDisplay != null)
+				onDisplay.dispatch();
 		});
 
 		return 1;
@@ -1539,14 +1667,28 @@ class Video extends openfl.display.Bitmap
 		if (_closing)
 			return;
 
-		if (alSource != null && alBufferPool != null)
+		if (alSource != null && alBufferPool != null && alQueuedBuffers != null)
 		{
 			alMutex.acquire();
 
-			for (alBuffer in AL.sourceUnqueueBuffers(alSource, AL.getSourcei(alSource, AL.BUFFERS_PROCESSED)))
-				alBufferPool.push(alBuffer);
+			if (_closing || alSource == null || alBufferPool == null || alQueuedBuffers == null)
+			{
+				alMutex.release();
+				return;
+			}
 
-			final alBuffer:Null<ALBuffer> = alBufferPool.shift();
+			final processed:Int = AL.getSourcei(alSource, AL.BUFFERS_PROCESSED);
+			if (processed > 0)
+			{
+				for (alBuffer in AL.sourceUnqueueBuffers(alSource, processed))
+					alBufferPool.push(alBuffer);
+
+				alQueuedBuffers.splice(0, processed);
+			}
+
+			var alBuffer:Null<ALBuffer> = alBufferPool.shift();
+			if (alBuffer == null)
+				alBuffer = AL.createBuffer();
 
 			if (alBuffer == null)
 			{
@@ -1559,14 +1701,15 @@ class Video extends openfl.display.Bitmap
 
 			alSamples.setUnmanagedData(cast samples, count);
 
-			alMutex.release();
-
 			AL.bufferData(alBuffer, alFormat, UInt8Array.fromBytes(Bytes.ofData(alSamples)), alSamples.length * alFrameSize, alSampleRate);
 
 			AL.sourceQueueBuffer(alSource, alBuffer);
+			alQueuedBuffers.push(alBuffer);
 
 			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PLAYING)
 				AL.sourcePlay(alSource);
+
+			alMutex.release();
 		}
 		#end
 	}
@@ -1582,7 +1725,7 @@ class Video extends openfl.display.Bitmap
 		{
 			alMutex.acquire();
 
-			if (AL.getSourcei(alSource, AL.SOURCE_STATE) == AL.PAUSED)
+			if (alSource != null && AL.getSourcei(alSource, AL.SOURCE_STATE) == AL.PAUSED)
 				AL.sourcePlay(alSource);
 
 			alMutex.release();
@@ -1601,7 +1744,7 @@ class Video extends openfl.display.Bitmap
 		{
 			alMutex.acquire();
 
-			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PAUSED)
+			if (alSource != null && AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PAUSED)
 				AL.sourcePause(alSource);
 
 			alMutex.release();
@@ -1620,8 +1763,24 @@ class Video extends openfl.display.Bitmap
 		{
 			alMutex.acquire();
 
-			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
-				AL.sourceStop(alSource);
+			if (alSource != null)
+			{
+				if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
+					AL.sourceStop(alSource);
+
+				if (alBufferPool != null)
+				{
+					final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
+					if (queued > 0)
+					{
+						for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
+							alBufferPool.push(alBuffer);
+					}
+				}
+
+				if (alQueuedBuffers != null)
+					alQueuedBuffers.resize(0);
+			}
 
 			alMutex.release();
 		}
@@ -1917,10 +2076,16 @@ class Video extends openfl.display.Bitmap
 
 		#if lime_openal
 		if (alSource == null)
+		{
 			alSource = AL.createSource();
+			AL.sourcef(alSource, AL.GAIN, _pendingVolume);
+		}
 
 		if (alBufferPool == null)
 			alBufferPool = AL.genBuffers(MAX_AUDIO_BUFFER_COUNT);
+
+		if (alQueuedBuffers == null)
+			alQueuedBuffers = [];
 		#end
 
 		LibVLC.audio_set_callbacks(mediaPlayer.raw, untyped __cpp__('audio_play'), untyped __cpp__('audio_pause'), untyped __cpp__('audio_resume'),

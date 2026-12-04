@@ -15,33 +15,39 @@ using StringTools;
 @:access(openfl.display3D.Context3D)
 class VideoTexture extends TextureBase
 {
+	@:noCompletion
+	private var __frameSize:Int = 0;
+
 	/**
 	 * Initializes a VideoTexture object.
 	 * 
 	 * @param context The context to use for texture operations.
 	 * @param bitmapData Initial bitmap data to populate the texture.
-	 * @param optimizeForRenderToTexture Whether to optimize this texture for render-to-texture operations (used by default).
+	 * @param optimizeForRenderToTexture Whether to allocate depth/stencil buffers for render-to-texture operations.
+	 * @param data Optional initial pixel data to upload immediately into the texture.
 	 */
-	public function new(context:Context3D, bitmapData:BitmapData, optimizeForRenderToTexture:Bool = true):Void
+	public function new(context:Context3D, bitmapData:BitmapData, optimizeForRenderToTexture:Bool = false, ?data:lime.utils.ArrayBufferView):Void
 	{
 		super(context);
 
 		__width = bitmapData.width;
 		__height = bitmapData.height;
+		__frameSize = __width * __height * 4;
 		__optimizeForRenderToTexture = optimizeForRenderToTexture;
 		__textureTarget = __context.gl.TEXTURE_2D;
 
 		@:nullSafety(Off)
 		{
+			final initialData:Null<lime.utils.ArrayBufferView> = (data != null && data.byteLength == __frameSize) ? data : (bitmapData.image != null ? bitmapData.image.data : null);
+
 			__context.__bindGLTexture2D(__textureID);
 
-			__context.gl.texImage2D(__textureTarget, 0, __internalFormat, __width, __height, 0, __format, __context.gl.UNSIGNED_BYTE, bitmapData.image?.data);
+			__context.gl.texImage2D(__textureTarget, 0, __internalFormat, __width, __height, 0, __format, __context.gl.UNSIGNED_BYTE, initialData);
 
 			__context.__bindGLTexture2D(null);
 		}
 
-		if (optimizeForRenderToTexture)
-			__getGLFramebuffer(true, 0, 0);
+		__getGLFramebuffer(optimizeForRenderToTexture, 0, 0);
 	}
 
 	/**
@@ -53,6 +59,9 @@ class VideoTexture extends TextureBase
 	 */
 	public function uploadFromTypedArray(data:lime.utils.ArrayBufferView):Void
 	{
+		if (data == null || data.byteLength != __frameSize)
+			return;
+
 		@:nullSafety(Off)
 		{
 			__context.__bindGLTexture2D(__textureID);
