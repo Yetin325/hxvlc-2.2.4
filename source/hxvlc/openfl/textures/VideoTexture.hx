@@ -47,7 +47,8 @@ class VideoTexture extends TextureBase
 			__context.__bindGLTexture2D(null);
 		}
 
-		__getGLFramebuffer(optimizeForRenderToTexture, 0, 0);
+		if (optimizeForRenderToTexture)
+			__getGLFramebuffer(optimizeForRenderToTexture, 0, 0);
 	}
 
 	/**
