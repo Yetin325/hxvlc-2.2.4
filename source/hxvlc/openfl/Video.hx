@@ -178,14 +178,21 @@ static inline void hxvlc_bridge_clear_frame(void *handle)
 	bridge->frameReady = false;
 }
 
+struct HxvlcVideoGcFreeGuard
+{
+	HxvlcVideoGcFreeGuard() { __hxcpp_enter_gc_free_zone(); }
+	~HxvlcVideoGcFreeGuard() { __hxcpp_exit_gc_free_zone(); }
+};
+
 static inline void hxvlc_bridge_begin_close(void *handle)
 {
 	if (!handle)
 		return;
 	auto &bridge = *static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
+	bridge->closing.store(true, std::memory_order_release);
 	{
+		HxvlcVideoGcFreeGuard gcGuard;
 		std::lock_guard<std::mutex> lk(bridge->ownerMutex);
-		bridge->closing.store(true, std::memory_order_release);
 		bridge->owner = nullptr;
 	}
 	{
@@ -194,6 +201,22 @@ static inline void hxvlc_bridge_begin_close(void *handle)
 		bridge->formatDirty = false;
 	}
 	bridge->eventMask.store(0, std::memory_order_release);
+}
+
+static inline void hxvlc_bridge_stop_mp(libvlc_media_player_t *mp)
+{
+	if (!mp)
+		return;
+	HxvlcVideoGcFreeGuard gcGuard;
+	libvlc_media_player_stop(mp);
+}
+
+static inline void hxvlc_bridge_set_media(libvlc_media_player_t *mp, libvlc_media_t *media)
+{
+	if (!mp)
+		return;
+	HxvlcVideoGcFreeGuard gcGuard;
+	libvlc_media_player_set_media(mp, media);
 }
 
 static inline void hxvlc_bridge_teardown_async(libvlc_media_player_t *mp, void *handle)
@@ -234,6 +257,7 @@ static inline void hxvlc_bridge_teardown_async(libvlc_media_player_t *mp, void *
 	}
 	catch (...)
 	{
+		HxvlcVideoGcFreeGuard gcGuard;
 		libvlc_media_player_stop(mp);
 		libvlc_video_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr);
 		libvlc_video_set_format_callbacks(mp, nullptr, nullptr);
@@ -1288,7 +1312,7 @@ class Video extends openfl.display.Bitmap
 			untyped __cpp__('::hxvlc_bridge_clear_frame({0})', _nativeBridgeHandle);
 
 		if (mediaPlayer != null)
-			LibVLC.media_player_stop(mediaPlayer.raw);
+			untyped __cpp__('::hxvlc_bridge_stop_mp({0})', mediaPlayer.raw);
 	}
 
 	/** Pauses playback. */
@@ -2489,7 +2513,7 @@ class Video extends openfl.display.Bitmap
 			}
 		}
 
-		LibVLC.media_player_set_media(mediaPlayer.raw, mediaItem.raw);
+		untyped __cpp__('::hxvlc_bridge_set_media({0}, {1})', mediaPlayer.raw, mediaItem.raw);
 
 		LibVLC.media_release(mediaItem.raw);
 	}
