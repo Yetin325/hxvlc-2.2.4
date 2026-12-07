@@ -15,7 +15,6 @@ import cpp.UInt8;
 import cpp.VoidStarConstStar;
 
 import haxe.Int64;
-import haxe.MainLoop;
 import haxe.io.Bytes;
 import haxe.io.BytesData;
 import haxe.io.BytesInput;
@@ -47,209 +46,644 @@ import lime.media.openal.ALSource;
 
 /** This class is a video player that uses LibVLC for seamless integration with OpenFL display objects. */
 @:access(openfl.display.BitmapData)
-@:cppFileCode('#include <cstring>')
+@:access(haxe.io.Bytes)
+@:cppFileCode('
+#include <vlc/vlc.h>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+struct HxvlcFrameBuffer
+{
+	unsigned char *data = nullptr;
+	size_t size = 0;
+	unsigned width = 0;
+	unsigned height = 0;
+
+	HxvlcFrameBuffer(unsigned w, unsigned h)
+		: size(static_cast<size_t>(w) * static_cast<size_t>(h) * 4), width(w), height(h)
+	{
+		if (size > 0)
+			data = static_cast<unsigned char *>(std::malloc(size));
+	}
+
+	~HxvlcFrameBuffer()
+	{
+		if (data)
+			std::free(data);
+	}
+
+	HxvlcFrameBuffer(const HxvlcFrameBuffer &) = delete;
+	HxvlcFrameBuffer &operator=(const HxvlcFrameBuffer &) = delete;
+};
+
+struct HxvlcEsEvent
+{
+	int kind = 0; // 0 = added, 1 = deleted, 2 = selected
+	int type = 0;
+	int id = 0;
+};
+
+enum HxvlcEventBits : uint32_t
+{
+	HXVLC_EVT_OPENING         = 1u << 0,
+	HXVLC_EVT_PLAYING         = 1u << 1,
+	HXVLC_EVT_STOPPED         = 1u << 2,
+	HXVLC_EVT_PAUSED          = 1u << 3,
+	HXVLC_EVT_END_REACHED     = 1u << 4,
+	HXVLC_EVT_ERROR           = 1u << 5,
+	HXVLC_EVT_MEDIA_CHANGED   = 1u << 6,
+	HXVLC_EVT_CORKED          = 1u << 7,
+	HXVLC_EVT_UNCORKED        = 1u << 8,
+	HXVLC_EVT_TIME_CHANGED    = 1u << 9,
+	HXVLC_EVT_POS_CHANGED     = 1u << 10,
+	HXVLC_EVT_LEN_CHANGED     = 1u << 11,
+	HXVLC_EVT_CHAPTER_CHANGED = 1u << 12,
+	HXVLC_EVT_PARSED_CHANGED  = 1u << 13,
+	HXVLC_EVT_META_CHANGED    = 1u << 14,
+	HXVLC_EVT_FORMAT_SETUP    = 1u << 15,
+	HXVLC_EVT_ES_CHANGED      = 1u << 16
+};
+
+struct HxvlcNativeBridge
+{
+	std::atomic<bool> closing{false};
+
+	std::mutex ownerMutex;
+	void *owner = nullptr;
+
+	libvlc_media_player_t *mp = nullptr;
+
+	// Triple-buffered native C++ pixel slots (zero HXCPP GC heap allocation,
+	// mutex held ONLY for ~20ns pointer swaps, never during decode/swscale or GL upload).
+	std::mutex frameMutex;
+	std::shared_ptr<HxvlcFrameBuffer> writeBuf;
+	std::shared_ptr<HxvlcFrameBuffer> readyBuf;
+	std::shared_ptr<HxvlcFrameBuffer> readBuf;
+	std::shared_ptr<HxvlcFrameBuffer> lockedBuf;
+	unsigned formatWidth = 0;
+	unsigned formatHeight = 0;
+	bool formatDirty = false;
+	bool frameReady = false;
+
+	// Pure C++ event queue / atomic bitmask (zero NativeAttach, zero MainLoop closures).
+	std::atomic<uint32_t> eventMask{0};
+	std::atomic<int64_t> lastTime{0};
+	std::atomic<float> lastPosition{0.0f};
+	std::atomic<int64_t> lastLength{0};
+	std::atomic<int> lastChapter{0};
+	std::atomic<int> lastParsedStatus{0};
+
+	std::mutex eventMutex;
+	std::string lastError;
+	std::vector<HxvlcEsEvent> esEvents;
+};
+
+static inline void *hxvlc_bridge_create(void *owner)
+{
+	auto *holder = new std::shared_ptr<HxvlcNativeBridge>(std::make_shared<HxvlcNativeBridge>());
+	(*holder)->owner = owner;
+	return static_cast<void *>(holder);
+}
+
+static inline void *hxvlc_bridge_raw(void *handle)
+{
+	if (!handle)
+		return nullptr;
+	return static_cast<void *>(static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle)->get());
+}
+
+static inline void hxvlc_bridge_set_mp(void *handle, libvlc_media_player_t *mp)
+{
+	if (!handle)
+		return;
+	auto &bridge = *static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
+	std::lock_guard<std::mutex> lk(bridge->frameMutex);
+	bridge->mp = mp;
+}
+
+static inline void hxvlc_bridge_clear_frame(void *handle)
+{
+	if (!handle)
+		return;
+	auto &bridge = *static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
+	std::lock_guard<std::mutex> lk(bridge->frameMutex);
+	bridge->frameReady = false;
+}
+
+static inline void hxvlc_bridge_begin_close(void *handle)
+{
+	if (!handle)
+		return;
+	auto &bridge = *static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
+	{
+		std::lock_guard<std::mutex> lk(bridge->ownerMutex);
+		bridge->closing.store(true, std::memory_order_release);
+		bridge->owner = nullptr;
+	}
+	{
+		std::lock_guard<std::mutex> lk(bridge->frameMutex);
+		bridge->frameReady = false;
+		bridge->formatDirty = false;
+	}
+	bridge->eventMask.store(0, std::memory_order_release);
+}
+
+static inline void hxvlc_bridge_teardown_async(libvlc_media_player_t *mp, void *handle)
+{
+	std::shared_ptr<HxvlcNativeBridge> bridge;
+	if (handle)
+	{
+		auto *holder = static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
+		bridge = std::move(*holder);
+		delete holder;
+	}
+
+	if (!mp)
+		return;
+
+	// Run libvlc_media_player_stop + release off the main render thread so destroying
+	// or replacing a mid-song video never stalls gameplay waiting for VLC threads to join.
+	try
+	{
+		std::thread([mp, bridge]() mutable {
+			libvlc_media_player_stop(mp);
+			libvlc_video_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr);
+			libvlc_video_set_format_callbacks(mp, nullptr, nullptr);
+			libvlc_audio_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+			libvlc_audio_set_volume_callback(mp, nullptr);
+			libvlc_audio_set_format_callbacks(mp, nullptr, nullptr);
+			libvlc_media_player_release(mp);
+			if (bridge)
+			{
+				std::lock_guard<std::mutex> lk(bridge->frameMutex);
+				bridge->mp = nullptr;
+				bridge->writeBuf.reset();
+				bridge->readyBuf.reset();
+				bridge->readBuf.reset();
+				bridge->lockedBuf.reset();
+			}
+		}).detach();
+	}
+	catch (...)
+	{
+		libvlc_media_player_stop(mp);
+		libvlc_video_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr);
+		libvlc_video_set_format_callbacks(mp, nullptr, nullptr);
+		libvlc_audio_set_callbacks(mp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+		libvlc_audio_set_volume_callback(mp, nullptr);
+		libvlc_audio_set_format_callbacks(mp, nullptr, nullptr);
+		libvlc_media_player_release(mp);
+	}
+}
+
+static bool hxvlc_is_opaque_chroma(const char *chroma)
+{
+	if (!chroma)
+		return false;
+	return (std::memcmp(chroma, "DX11", 4) == 0 ||
+		std::memcmp(chroma, "DXA9", 4) == 0 ||
+		std::memcmp(chroma, "D3D9", 4) == 0 ||
+		std::memcmp(chroma, "ANOP", 4) == 0 ||
+		std::memcmp(chroma, "CVPX", 4) == 0 ||
+		std::memcmp(chroma, "VAOP", 4) == 0 ||
+		std::memcmp(chroma, "VDPA", 4) == 0 ||
+		std::memcmp(chroma, "MMAL", 4) == 0);
+}
+
+static bool hxvlc_calc_video_size(libvlc_media_player_t *mp, unsigned *outW, unsigned *outH)
+{
+	if (!mp || !outW || !outH)
+		return false;
+
+	libvlc_media_t *media = libvlc_media_player_get_media(mp);
+	if (!media)
+		return false;
+
+	libvlc_media_track_t **tracks = nullptr;
+	unsigned count = libvlc_media_tracks_get(media, &tracks);
+	int curTrack = libvlc_video_get_track(mp);
+	bool ok = false;
+
+	for (unsigned i = 0; i < count; ++i)
+	{
+		libvlc_media_track_t *t = tracks[i];
+		if (!t || t->i_type != libvlc_track_video || t->i_id != curTrack || !t->video)
+			continue;
+
+		unsigned tw = t->video->i_width;
+		unsigned th = t->video->i_height;
+		if (tw == 0 || th == 0)
+			break;
+
+		unsigned sarNum = t->video->i_sar_num;
+		unsigned sarDen = t->video->i_sar_den;
+		if (sarNum > 0 && sarDen > 0)
+			tw = (tw / sarDen) * sarNum + ((tw % sarDen) * sarNum) / sarDen;
+
+		if (t->video->i_orientation == libvlc_video_orient_right_bottom)
+		{
+			*outW = th;
+			*outH = tw;
+		}
+		else
+		{
+			*outW = tw;
+			*outH = th;
+		}
+
+		ok = true;
+		break;
+	}
+
+	if (tracks)
+		libvlc_media_tracks_release(tracks, count);
+	libvlc_media_release(media);
+	return ok;
+}
+
+static unsigned hxvlc_video_format_setup(void **opaque, char *chroma, unsigned *width, unsigned *height, unsigned *pitches, unsigned *lines)
+{
+	if (!opaque || !*opaque || !chroma || !width || !height || !pitches || !lines)
+		return 0;
+
+	if (hxvlc_is_opaque_chroma(chroma))
+		return 0;
+
+	auto *bridge = static_cast<HxvlcNativeBridge *>(*opaque);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return 0;
+
+	std::memcpy(chroma, "RV32", 4);
+
+	unsigned origW = *width;
+	unsigned origH = *height;
+	unsigned w = origW;
+	unsigned h = origH;
+
+	libvlc_media_player_t *mp = nullptr;
+	{
+		std::lock_guard<std::mutex> lk(bridge->frameMutex);
+		mp = bridge->mp;
+	}
+
+	if (!hxvlc_calc_video_size(mp, &w, &h) || w == 0 || h == 0)
+	{
+		w = origW;
+		h = origH;
+	}
+
+	if (w == 0 || h == 0)
+		return 0;
+
+	*width = w;
+	*height = h;
+	pitches[0] = w * 4;
+	lines[0] = h;
+
+	bool needAlloc = false;
+	{
+		std::lock_guard<std::mutex> lk(bridge->frameMutex);
+		needAlloc = (!bridge->writeBuf || !bridge->readyBuf || !bridge->readBuf ||
+			bridge->formatWidth != w || bridge->formatHeight != h);
+	}
+
+	std::shared_ptr<HxvlcFrameBuffer> newWrite;
+	std::shared_ptr<HxvlcFrameBuffer> newReady;
+	std::shared_ptr<HxvlcFrameBuffer> newRead;
+	if (needAlloc)
+	{
+		// Allocate native C++ buffers outside frameMutex and completely outside HXCPP GC.
+		newWrite = std::make_shared<HxvlcFrameBuffer>(w, h);
+		newReady = std::make_shared<HxvlcFrameBuffer>(w, h);
+		newRead = std::make_shared<HxvlcFrameBuffer>(w, h);
+		if (!newWrite->data || !newReady->data || !newRead->data)
+			return 0;
+	}
+
+	{
+		std::lock_guard<std::mutex> lk(bridge->frameMutex);
+		if (bridge->closing.load(std::memory_order_acquire))
+			return 0;
+		if (needAlloc)
+		{
+			bridge->writeBuf = std::move(newWrite);
+			bridge->readyBuf = std::move(newReady);
+			bridge->readBuf = std::move(newRead);
+		}
+		bridge->formatWidth = w;
+		bridge->formatHeight = h;
+		bridge->formatDirty = true;
+		bridge->frameReady = false;
+	}
+
+	bridge->eventMask.fetch_or(HXVLC_EVT_FORMAT_SETUP, std::memory_order_release);
+	return 1;
+}
+
+static void *hxvlc_video_lock(void *opaque, void **planes)
+{
+	if (!opaque || !planes)
+		return nullptr;
+
+	auto *bridge = static_cast<HxvlcNativeBridge *>(opaque);
+	std::lock_guard<std::mutex> lk(bridge->frameMutex);
+	bridge->lockedBuf = bridge->writeBuf;
+	planes[0] = (bridge->lockedBuf && bridge->lockedBuf->data) ? bridge->lockedBuf->data : nullptr;
+	return nullptr;
+}
+
+static void hxvlc_video_unlock(void *opaque, void *, void *const *)
+{
+	if (!opaque)
+		return;
+
+	auto *bridge = static_cast<HxvlcNativeBridge *>(opaque);
+	std::lock_guard<std::mutex> lk(bridge->frameMutex);
+	bridge->lockedBuf.reset();
+}
+
+static void hxvlc_video_display(void *opaque, void *)
+{
+	if (!opaque)
+		return;
+
+	auto *bridge = static_cast<HxvlcNativeBridge *>(opaque);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	std::lock_guard<std::mutex> lk(bridge->frameMutex);
+	if (!bridge->closing.load(std::memory_order_acquire) && bridge->writeBuf && bridge->readyBuf &&
+		bridge->writeBuf->width == bridge->formatWidth && bridge->writeBuf->height == bridge->formatHeight)
+	{
+		std::swap(bridge->writeBuf, bridge->readyBuf);
+		bridge->frameReady = true;
+	}
+}
+
+static void hxvlc_event_callback(const libvlc_event_t *p_event, void *p_data)
+{
+	if (!p_event || !p_data)
+		return;
+
+	auto *bridge = static_cast<HxvlcNativeBridge *>(p_data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	switch (p_event->type)
+	{
+		case libvlc_MediaPlayerOpening:
+			bridge->eventMask.fetch_or(HXVLC_EVT_OPENING, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerPlaying:
+			bridge->eventMask.fetch_or(HXVLC_EVT_PLAYING, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerStopped:
+			bridge->eventMask.fetch_or(HXVLC_EVT_STOPPED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerPaused:
+			bridge->eventMask.fetch_or(HXVLC_EVT_PAUSED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerEndReached:
+			bridge->eventMask.fetch_or(HXVLC_EVT_END_REACHED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerEncounteredError:
+		{
+			const char *err = libvlc_errmsg();
+			{
+				std::lock_guard<std::mutex> lk(bridge->eventMutex);
+				bridge->lastError = (err && err[0]) ? std::string(err) : std::string("Unknown error");
+			}
+			bridge->eventMask.fetch_or(HXVLC_EVT_ERROR, std::memory_order_release);
+			break;
+		}
+		case libvlc_MediaPlayerMediaChanged:
+			bridge->eventMask.fetch_or(HXVLC_EVT_MEDIA_CHANGED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerESAdded:
+		case libvlc_MediaPlayerESDeleted:
+		case libvlc_MediaPlayerESSelected:
+		{
+			HxvlcEsEvent ev;
+			ev.kind = (p_event->type == libvlc_MediaPlayerESAdded) ? 0 :
+				((p_event->type == libvlc_MediaPlayerESDeleted) ? 1 : 2);
+			ev.type = static_cast<int>(p_event->u.media_player_es_changed.i_type);
+			ev.id = p_event->u.media_player_es_changed.i_id;
+			{
+				std::lock_guard<std::mutex> lk(bridge->eventMutex);
+				if (bridge->esEvents.size() < 64)
+					bridge->esEvents.push_back(ev);
+			}
+			bridge->eventMask.fetch_or(HXVLC_EVT_ES_CHANGED, std::memory_order_release);
+			break;
+		}
+		case libvlc_MediaPlayerCorked:
+			bridge->eventMask.fetch_or(HXVLC_EVT_CORKED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerUncorked:
+			bridge->eventMask.fetch_or(HXVLC_EVT_UNCORKED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerTimeChanged:
+			bridge->lastTime.store(p_event->u.media_player_time_changed.new_time, std::memory_order_relaxed);
+			bridge->eventMask.fetch_or(HXVLC_EVT_TIME_CHANGED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerPositionChanged:
+			bridge->lastPosition.store(p_event->u.media_player_position_changed.new_position, std::memory_order_relaxed);
+			bridge->eventMask.fetch_or(HXVLC_EVT_POS_CHANGED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerLengthChanged:
+			bridge->lastLength.store(p_event->u.media_player_length_changed.new_length, std::memory_order_relaxed);
+			bridge->eventMask.fetch_or(HXVLC_EVT_LEN_CHANGED, std::memory_order_release);
+			break;
+		case libvlc_MediaPlayerChapterChanged:
+			bridge->lastChapter.store(p_event->u.media_player_chapter_changed.new_chapter, std::memory_order_relaxed);
+			bridge->eventMask.fetch_or(HXVLC_EVT_CHAPTER_CHANGED, std::memory_order_release);
+			break;
+		case libvlc_MediaParsedChanged:
+			bridge->lastParsedStatus.store(p_event->u.media_parsed_changed.new_status, std::memory_order_relaxed);
+			bridge->eventMask.fetch_or(HXVLC_EVT_PARSED_CHANGED, std::memory_order_release);
+			break;
+		case libvlc_MediaMetaChanged:
+			bridge->eventMask.fetch_or(HXVLC_EVT_META_CHANGED, std::memory_order_release);
+			break;
+		default:
+			break;
+	}
+}
+')
 @:cppNamespaceCode('
 static int media_open(void *opaque, void **datap, uint64_t *sizep)
 {
-	if (opaque)
-	{
-		(*datap) = opaque;
+	if (!opaque || !datap || !sizep)
+		return -1;
 
-		hx::NativeAttach nativeAttach;
+	(*datap) = opaque;
 
-		int result = reinterpret_cast<Video_obj *>(opaque)->mediaOpen(sizep);
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(opaque);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return -1;
 
-		return result;
-	}
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return -1;
 
-	return -1;
+	hx::NativeAttach nativeAttach;
+	return reinterpret_cast<Video_obj *>(bridge->owner)->mediaOpen(sizep);
 }
 
 static ssize_t media_read(void *opaque, unsigned char *buf, size_t len)
 {
-	if (opaque)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!opaque)
+		return -1;
 
-		ssize_t bytesToRead = reinterpret_cast<Video_obj *>(opaque)->mediaRead(buf, len);
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(opaque);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return 0;
 
-		return bytesToRead;
-	}
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return 0;
 
-	return -1;
+	hx::NativeAttach nativeAttach;
+	return reinterpret_cast<Video_obj *>(bridge->owner)->mediaRead(buf, len);
 }
 
 static int media_seek(void *opaque, uint64_t offset)
 {
-	if (opaque)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!opaque)
+		return -1;
 
-		int success = reinterpret_cast<Video_obj *>(opaque)->mediaSeek(offset);
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(opaque);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return -1;
 
-		return success;
-	}
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return -1;
 
-	return -1;
-}
-
-static void *video_lock(void *opaque, void **planes)
-{
-	if (opaque)
-	{
-		hx::NativeAttach nativeAttach;
-
-		void *picture = reinterpret_cast<Video_obj *>(opaque)->videoLock(planes);
-
-		return picture;
-	}
-
-	return nullptr;
-}
-
-static void video_unlock(void *opaque, void *picture, void *const *planes)
-{
-	if (opaque)
-	{
-		hx::NativeAttach nativeAttach;
-
-		reinterpret_cast<Video_obj *>(opaque)->videoUnlock(planes);
-	}
-}
-
-static void video_display(void *opaque, void *picture)
-{
-	if (opaque)
-	{
-		hx::NativeAttach nativeAttach;
-
-		reinterpret_cast<Video_obj *>(opaque)->videoDisplay(picture);
-	}
-}
-
-static unsigned video_format_setup(void **opaque, char *chroma, unsigned *width, unsigned *height, unsigned *pitches, unsigned *lines)
-{
-	if (opaque && (*opaque))
-	{
-		if (chroma && (
-			std::memcmp(chroma, "DX11", 4) == 0 ||
-			std::memcmp(chroma, "DXA9", 4) == 0 ||
-			std::memcmp(chroma, "D3D9", 4) == 0 ||
-			std::memcmp(chroma, "ANOP", 4) == 0 ||
-			std::memcmp(chroma, "CVPX", 4) == 0 ||
-			std::memcmp(chroma, "VAOP", 4) == 0 ||
-			std::memcmp(chroma, "VDPA", 4) == 0 ||
-			std::memcmp(chroma, "MMAL", 4) == 0))
-			return 0;
-
-		hx::NativeAttach nativeAttach;
-
-		int pictureBuffers = reinterpret_cast<Video_obj *>(*opaque)->videoFormatSetup(chroma, width, height, pitches, lines);
-
-		return pictureBuffers;
-	}
-
-	return 0;
+	hx::NativeAttach nativeAttach;
+	return reinterpret_cast<Video_obj *>(bridge->owner)->mediaSeek(offset);
 }
 
 static void audio_play(void *data, const void *samples, unsigned count, int64_t pts)
 {
-	if (data)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!data)
+		return;
 
-		reinterpret_cast<Video_obj *>(data)->audioPlay((unsigned char *)samples, count, pts);
-	}
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return;
+
+	hx::NativeAttach nativeAttach;
+	reinterpret_cast<Video_obj *>(bridge->owner)->audioPlay((unsigned char *)samples, count, pts);
 }
 
 static void audio_resume(void *data, int64_t pts)
 {
-	if (data)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!data)
+		return;
 
-		reinterpret_cast<Video_obj *>(data)->audioResume(pts);
-	}
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return;
+
+	hx::NativeAttach nativeAttach;
+	reinterpret_cast<Video_obj *>(bridge->owner)->audioResume(pts);
 }
 
 static void audio_pause(void *data, int64_t pts)
 {
-	if (data)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!data)
+		return;
 
-		reinterpret_cast<Video_obj *>(data)->audioPause(pts);
-	}
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return;
+
+	hx::NativeAttach nativeAttach;
+	reinterpret_cast<Video_obj *>(bridge->owner)->audioPause(pts);
 }
 
 static void audio_flush(void *data, int64_t pts)
 {
-	if (data)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!data)
+		return;
 
-		reinterpret_cast<Video_obj *>(data)->audioFlush(pts);
-	}
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return;
+
+	hx::NativeAttach nativeAttach;
+	reinterpret_cast<Video_obj *>(bridge->owner)->audioFlush(pts);
 }
 
 static int audio_setup(void **data, char *format, unsigned *rate, unsigned *channels)
 {
-	if (data && *data)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!data || !*data)
+		return 1;
 
-		int result = reinterpret_cast<Video_obj *>(*data)->audioSetup(format, rate, channels);
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(*data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return 1;
 
-		return result;
-	}
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return 1;
 
-	return 1;
+	hx::NativeAttach nativeAttach;
+	return reinterpret_cast<Video_obj *>(bridge->owner)->audioSetup(format, rate, channels);
 }
 
 static void audio_set_volume(void *data, float volume, bool mute)
 {
-	if (data)
-	{
-		hx::NativeAttach nativeAttach;
+	if (!data)
+		return;
 
-		reinterpret_cast<Video_obj *>(data)->audioSetVolume(volume, mute);
-	}
+	auto *bridge = static_cast<::HxvlcNativeBridge *>(data);
+	if (bridge->closing.load(std::memory_order_acquire))
+		return;
+
+	std::lock_guard<std::mutex> lock(bridge->ownerMutex);
+	if (bridge->closing.load(std::memory_order_acquire) || !bridge->owner)
+		return;
+
+	hx::NativeAttach nativeAttach;
+	reinterpret_cast<Video_obj *>(bridge->owner)->audioSetVolume(volume, mute);
 }
-
-static void event_manager_callbacks(const libvlc_event_t *p_event, void *p_data)
-{
-	if (p_data)
-	{
-		hx::NativeAttach nativeAttach;
-
-		reinterpret_cast<Video_obj *>(p_data)->eventManagerCallbacks(p_event);
-	}
-}')
+')
 class Video extends openfl.display.Bitmap
 {
 	#if lime_openal
-	/** The number of buffers used for the buffer pool. */
+	/** The initial number of buffers pre-allocated for the OpenAL buffer pool. */
 	@:noCompletion
-	private static final MAX_AUDIO_BUFFER_COUNT:Int = DefineMacro.getInt('HXVLC_MAX_AUDIO_BUFFER_COUNT', 64);
+	private static final MAX_AUDIO_BUFFER_COUNT:Int = DefineMacro.getInt('HXVLC_MAX_AUDIO_BUFFER_COUNT', 16);
 	#end
 
 	/**
 	 * Regular expression used to validate the structure of a URL.
-	 * 
-	 * This regex checks that the URL:
-	 * 
-	 * 1. Starts with a valid protocol (letters, digits, or special characters like '+', '.', or '-').
-	 * 2. Contains "://" after the protocol.
-	 * 3. Does not contain spaces after the "://".
-	 * 
-	 * This validation does not restrict specific protocols, so it allows any protocol
-	 * that follows the general URL format (e.g., https://, ftp://, file://).
-	 * 
-	 * Example:
-	 * - "https://example.com" -> valid
-	 * - "ftp://files.server" -> valid
-	 * - "invalid_url://something" -> invalid
-	 * - "https:// example.com" -> invalid (space after '://')
 	 */
 	@:noCompletion
 	private static final URL_VERIFICATION_REGEX:EReg = ~/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\/[^\s]*$/;
@@ -398,9 +832,6 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	private final lifecycleMutex:Mutex = new Mutex();
 
-	@:noCompletion
-	private final textureMutex:Mutex = new Mutex();
-
 	#if lime_openal
 	@:noCompletion
 	private final alMutex:Mutex = new Mutex();
@@ -421,10 +852,14 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	private var _novaNativeCallbackPinned:Bool = false;
 
-	// LibVLC keeps the opaque pointer until its owning player/media is released.
-	// Keep one stable native identity for that complete native lifetime.
 	@:noCompletion
 	private var _novaNativeCallbackContext:RawPointer<cpp.Void> = untyped NULL;
+
+	@:noCompletion
+	private var _nativeBridgeHandle:RawPointer<cpp.Void> = untyped NULL;
+
+	@:noCompletion
+	private var _appUpdateAttached:Bool = false;
 
 	@:noCompletion
 	private var textureWidth:UInt32 = 0;
@@ -432,17 +867,15 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	private var textureHeight:UInt32 = 0;
 
+	// Zero-allocation reusable unmanaged view wrappers used solely on the main thread during GL upload.
 	@:noCompletion
-	private var texturePlanes:Null<BytesData>;
+	private var uploadBytesData:Null<BytesData>;
 
 	@:noCompletion
-	private var texturePlanesBytes:Null<Bytes>;
+	private var uploadBytes:Null<Bytes>;
 
 	@:noCompletion
-	private var texturePlanesArray:Null<UInt8Array>;
-
-	@:noCompletion
-	private var videoFramePending:Bool = false;
+	private var uploadView:Null<UInt8Array>;
 
 	#if lime_openal
 	@:noCompletion
@@ -462,6 +895,12 @@ class Video extends openfl.display.Bitmap
 
 	@:noCompletion
 	private var alSamples:Null<BytesData>;
+
+	@:noCompletion
+	private var alSamplesBytes:Null<Bytes>;
+
+	@:noCompletion
+	private var alSamplesView:Null<UInt8Array>;
 
 	@:noCompletion
 	private var alSampleRate:UInt32 = 0;
@@ -524,6 +963,17 @@ class Video extends openfl.display.Bitmap
 		#end
 	}
 
+	@:noCompletion
+	private function ensureNativeBridge():RawPointer<cpp.Void>
+	{
+		if (_nativeBridgeHandle == null)
+		{
+			final ownerPtr:RawPointer<cpp.Void> = retainNativeCallbackPin();
+			_nativeBridgeHandle = untyped __cpp__('::hxvlc_bridge_create({0})', ownerPtr);
+		}
+		return untyped __cpp__('::hxvlc_bridge_raw({0})', _nativeBridgeHandle);
+	}
+
 	/**
 	 * Loads media from the specified location.
 	 * 
@@ -581,6 +1031,14 @@ class Video extends openfl.display.Bitmap
 		if (Handle.instance == null)
 			return false;
 
+		final bridgeRaw:RawPointer<cpp.Void> = ensureNativeBridge();
+
+		if (!_appUpdateAttached && Lib.application != null)
+		{
+			Lib.application.onUpdate.add(onAppUpdate);
+			_appUpdateAttached = true;
+		}
+
 		var mediaItem:Pointer<LibVLC_Media_T>;
 
 		if (location != null)
@@ -600,13 +1058,12 @@ class Video extends openfl.display.Bitmap
 			}
 			else if ((location is Bytes))
 			{
-				final callbackContext:RawPointer<cpp.Void> = retainNativeCallbackPin();
 				mediaMutex.acquire();
 
 				mediaInput = new BytesInput(cast(location, Bytes));
 
 				mediaItem = Pointer.fromRaw(LibVLC.media_new_callbacks(Handle.instance.raw, untyped __cpp__('media_open'), untyped __cpp__('media_read'),
-					untyped __cpp__('media_seek'), untyped NULL, callbackContext));
+					untyped __cpp__('media_seek'), untyped NULL, bridgeRaw));
 
 				mediaMutex.release();
 			}
@@ -622,9 +1079,10 @@ class Video extends openfl.display.Bitmap
 
 			if (mediaPlayer != null)
 			{
-				setupAudio();
-				setupVideo();
-				setupEvents();
+				untyped __cpp__('::hxvlc_bridge_set_mp({0}, {1})', _nativeBridgeHandle, mediaPlayer.raw);
+				setupAudio(bridgeRaw);
+				setupVideo(bridgeRaw);
+				setupEvents(bridgeRaw);
 			}
 			else
 				trace('Unable to initialize the LibVLC media player.');
@@ -672,6 +1130,7 @@ class Video extends openfl.display.Bitmap
 							setMediaToPlayer(mediaSubItem, options);
 
 							LibVLC.media_list_release(currentMediaSubItems.raw);
+							LibVLC.media_release(currentMediaItem.raw);
 
 							return true;
 						}
@@ -706,8 +1165,9 @@ class Video extends openfl.display.Bitmap
 
 				if (eventManager != null)
 				{
-					addEvent(eventManager, LibVLC_MediaParsedChanged);
-					addEvent(eventManager, LibVLC_MediaMetaChanged);
+					final bridgeRaw:RawPointer<cpp.Void> = ensureNativeBridge();
+					addEvent(eventManager, LibVLC_MediaParsedChanged, bridgeRaw);
+					addEvent(eventManager, LibVLC_MediaMetaChanged, bridgeRaw);
 				}
 				else
 					trace('Unable to initialize the LibVLC media event manager.');
@@ -752,9 +1212,9 @@ class Video extends openfl.display.Bitmap
 	}
 
 	/**
-	 * Gets the description of available audio tracks of the current media player.
+	 * Gets the description of available video tracks of the current media player.
 	 * 
-	 * @return The list containing descriptions of available audio tracks.
+	 * @return The list containing descriptions of available video tracks.
 	 */
 	public function getVideoDescription():Array<TrackDescription>
 	{
@@ -792,9 +1252,9 @@ class Video extends openfl.display.Bitmap
 	}
 
 	/**
-	 * Gets the description of available available video subtitles of the current media player.
+	 * Gets the description of available video subtitles of the current media player.
 	 * 
-	 * @return The list containing descriptions of available available video subtitles.
+	 * @return The list containing descriptions of available video subtitles.
 	 */
 	public function getSpuDescription():Array<TrackDescription>
 	{
@@ -824,7 +1284,8 @@ class Video extends openfl.display.Bitmap
 	/** Stops playback. */
 	public function stop():Void
 	{
-		videoFramePending = false;
+		if (_nativeBridgeHandle != null)
+			untyped __cpp__('::hxvlc_bridge_clear_frame({0})', _nativeBridgeHandle);
 
 		if (mediaPlayer != null)
 			LibVLC.media_player_stop(mediaPlayer.raw);
@@ -954,80 +1415,86 @@ class Video extends openfl.display.Bitmap
 		_disposed = true;
 		_closing = true;
 
-		if (mediaPlayer != null)
+		if (_appUpdateAttached && Lib.application != null)
 		{
-			LibVLC.media_player_stop(mediaPlayer.raw);
-			LibVLC.video_set_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL, untyped NULL, untyped NULL);
-			LibVLC.video_set_format_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL);
-			LibVLC.audio_set_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL, untyped NULL, untyped NULL, untyped NULL, untyped NULL);
-			LibVLC.audio_set_volume_callback(mediaPlayer.raw, untyped NULL);
-			LibVLC.audio_set_format_callbacks(mediaPlayer.raw, untyped NULL, untyped NULL);
-			LibVLC.media_player_release(mediaPlayer.raw);
-			mediaPlayer = null;
+			Lib.application.onUpdate.remove(onAppUpdate);
+			_appUpdateAttached = false;
 		}
+
+		// Atomically sever VLC -> Video_obj callbacks before releasing GPU/AL/GC resources.
+		// Waits only for any in-flight microsecond audio/media callback, never for VLC stop/join.
+		if (_nativeBridgeHandle != null)
+			untyped __cpp__('::hxvlc_bridge_begin_close({0})', _nativeBridgeHandle);
 
 		mediaMutex.acquire();
-
 		mediaInput = null;
+		mediaMutex.release();
 
+		if (bitmapData != null)
 		{
-			mediaMutex.release();
+			if (bitmapData.__texture != null)
+				bitmapData.__texture.dispose();
+
+			bitmapData.dispose();
+			@:nullSafety(Off)
+			bitmapData = null;
 		}
 
-		textureMutex.acquire();
-
-		{
-			if (bitmapData != null)
-			{
-				if (bitmapData.__texture != null)
-					bitmapData.__texture.dispose();
-
-				bitmapData.dispose();
-			}
-
-			videoFramePending = false;
-			textureWidth = 0;
-			textureHeight = 0;
-			texturePlanes = null;
-			texturePlanesBytes = null;
-			texturePlanesArray = null;
-		}
-
-		textureMutex.release();
+		textureWidth = 0;
+		textureHeight = 0;
+		if (uploadBytesData != null)
+			uploadBytesData.setUnmanagedData(Pointer.fromRaw(untyped __cpp__('(unsigned char *)0')), 0);
+		uploadBytesData = null;
+		uploadBytes = null;
+		uploadView = null;
 
 		#if lime_openal
 		alMutex.acquire();
 
+		if (alSource != null)
 		{
-			if (alSource != null)
+			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
+				AL.sourceStop(alSource);
+
+			final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
+			if (queued > 0)
 			{
-				if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
-					AL.sourceStop(alSource);
-
-				final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
-				if (queued > 0)
-				{
-					for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
-						AL.deleteBuffer(alBuffer);
-				}
-
-				AL.deleteSource(alSource);
-				alSource = null;
+				for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
+					AL.deleteBuffer(alBuffer);
 			}
 
-			if (alBufferPool != null)
-			{
-				AL.deleteBuffers(alBufferPool);
-				alBufferPool = null;
-			}
-
-			alQueuedBuffers = null;
+			AL.deleteSource(alSource);
+			alSource = null;
 		}
+
+		if (alBufferPool != null)
+		{
+			AL.deleteBuffers(alBufferPool);
+			alBufferPool = null;
+		}
+
+		alQueuedBuffers = null;
+		if (alSamples != null)
+			alSamples.setUnmanagedData(Pointer.fromRaw(untyped __cpp__('(unsigned char *)0')), 0);
+		alSamples = null;
+		alSamplesBytes = null;
+		alSamplesView = null;
 
 		alMutex.release();
 		#end
 
 		releaseNativeCallbackPin();
+
+		final mpToRelease:Null<Pointer<LibVLC_Media_Player_T>> = mediaPlayer;
+		mediaPlayer = null;
+		final bridgeToRelease:RawPointer<cpp.Void> = _nativeBridgeHandle;
+		_nativeBridgeHandle = untyped NULL;
+
+		if (mpToRelease != null)
+			untyped __cpp__('::hxvlc_bridge_teardown_async({0}, {1})', mpToRelease.raw, bridgeToRelease);
+		else if (bridgeToRelease != null)
+			untyped __cpp__('::hxvlc_bridge_teardown_async(nullptr, {0})', bridgeToRelease);
+
 		lifecycleMutex.release();
 	}
 
@@ -1254,8 +1721,10 @@ class Video extends openfl.display.Bitmap
 		#if lime_openal
 		_pendingVolume = Math.abs(value);
 
+		alMutex.acquire();
 		if (alSource != null)
 			AL.sourcef(alSource, AL.GAIN, _pendingVolume);
+		alMutex.release();
 		#end
 
 		return value;
@@ -1376,41 +1845,302 @@ class Video extends openfl.display.Bitmap
 	}
 
 	@:noCompletion
-	private override function __enterFrame(deltaTime:Float):Void
+	private function onAppUpdate(deltaTime:Float):Void
 	{
-		if (videoFramePending)
-			uploadPendingFrame();
+		if (stage == null)
+			pollNative();
 	}
 
 	@:noCompletion
-	private function uploadPendingFrame():Void
+	private override function __enterFrame(deltaTime:Float):Void
 	{
-		if (!videoFramePending || !isValid())
+		pollNative();
+	}
+
+	@:noCompletion
+	private function pollNative():Void
+	{
+		if (!isValid() || _nativeBridgeHandle == null)
 			return;
 
-		var dispatched:Bool = false;
+		final bridgeRaw:RawPointer<cpp.Void> = untyped __cpp__('::hxvlc_bridge_raw({0})', _nativeBridgeHandle);
+		if (bridgeRaw == null)
+			return;
 
-		textureMutex.acquire();
+		final mask:UInt32 = untyped __cpp__('static_cast<::HxvlcNativeBridge *>({0})->eventMask.exchange(0, std::memory_order_acq_rel)', bridgeRaw);
 
-		if (videoFramePending && bitmapData != null && texturePlanes != null && bitmapData.width == textureWidth && bitmapData.height == textureHeight)
+		// 1. Handle format setup first so GPU texture is allocated with NULL initial pixels (zero stall)
+		//    before attempting to upload any ready frame in the same tick.
+		if ((mask & (1 << 15)) != 0)
 		{
-			videoFramePending = false;
-
-			if (bitmapData.__texture != null && texturePlanesArray != null)
-				cast(bitmapData.__texture, VideoTexture).uploadFromTypedArray(texturePlanesArray);
-			else if (bitmapData.image != null && texturePlanesBytes != null)
-				bitmapData.setPixels(bitmapData.rect, texturePlanesBytes);
-
-			if (__renderable)
-				__setRenderDirty();
-
-			dispatched = true;
+			handleFormatSetup(bridgeRaw);
+			if (!isValid())
+				return;
 		}
 
-		textureMutex.release();
+		// 2. Swap & upload ready decoded frame lock-free (mutex held only for ~20ns pointer swap).
+		if (pollFrameUpload(bridgeRaw))
+		{
+			if (isValid() && onDisplay != null)
+				onDisplay.dispatch();
+			if (!isValid())
+				return;
+		}
 
-		if (dispatched && isValid() && onDisplay != null)
-			onDisplay.dispatch();
+		if (mask == 0)
+			return;
+
+		if ((mask & (1 << 0)) != 0 && isValid() && onOpening != null)
+			onOpening.dispatch();
+
+		if ((mask & (1 << 6)) != 0 && isValid() && onMediaChanged != null)
+			onMediaChanged.dispatch();
+
+		if ((mask & (1 << 16)) != 0 && isValid())
+			dispatchPendingESEvents(bridgeRaw);
+
+		if ((mask & (1 << 11)) != 0 && isValid() && onLengthChanged != null)
+		{
+			final newLength:Int64 = untyped __cpp__('static_cast<::HxvlcNativeBridge *>({0})->lastLength.load(std::memory_order_relaxed)', bridgeRaw);
+			onLengthChanged.dispatch(newLength);
+		}
+
+		if ((mask & (1 << 1)) != 0 && isValid() && onPlaying != null)
+			onPlaying.dispatch();
+
+		if ((mask & (1 << 7)) != 0 && isValid() && onCorked != null)
+			onCorked.dispatch();
+
+		if ((mask & (1 << 8)) != 0 && isValid() && onUncorked != null)
+			onUncorked.dispatch();
+
+		if ((mask & (1 << 9)) != 0 && isValid() && onTimeChanged != null)
+		{
+			final newTime:Int64 = untyped __cpp__('static_cast<::HxvlcNativeBridge *>({0})->lastTime.load(std::memory_order_relaxed)', bridgeRaw);
+			onTimeChanged.dispatch(newTime);
+		}
+
+		if ((mask & (1 << 10)) != 0 && isValid() && onPositionChanged != null)
+		{
+			final newPos:Single = untyped __cpp__('static_cast<::HxvlcNativeBridge *>({0})->lastPosition.load(std::memory_order_relaxed)', bridgeRaw);
+			onPositionChanged.dispatch(newPos);
+		}
+
+		if ((mask & (1 << 12)) != 0 && isValid() && onChapterChanged != null)
+		{
+			final newChapter:Int = untyped __cpp__('static_cast<::HxvlcNativeBridge *>({0})->lastChapter.load(std::memory_order_relaxed)', bridgeRaw);
+			onChapterChanged.dispatch(newChapter);
+		}
+
+		if ((mask & (1 << 13)) != 0 && isValid() && onMediaParsedChanged != null)
+		{
+			final newStatus:Int = untyped __cpp__('static_cast<::HxvlcNativeBridge *>({0})->lastParsedStatus.load(std::memory_order_relaxed)', bridgeRaw);
+			onMediaParsedChanged.dispatch(newStatus);
+		}
+
+		if ((mask & (1 << 14)) != 0 && isValid() && onMediaMetaChanged != null)
+			onMediaMetaChanged.dispatch();
+
+		if ((mask & (1 << 3)) != 0 && isValid() && onPaused != null)
+			onPaused.dispatch();
+
+		if ((mask & (1 << 2)) != 0 && isValid() && onStopped != null)
+			onStopped.dispatch();
+
+		if ((mask & (1 << 4)) != 0 && isValid() && onEndReached != null)
+			onEndReached.dispatch();
+
+		if ((mask & (1 << 5)) != 0 && isValid() && onEncounteredError != null)
+		{
+			var errStr:String = 'Unknown error';
+			untyped __cpp__('
+				{
+					::HxvlcNativeBridge *b = static_cast<::HxvlcNativeBridge *>({0});
+					std::lock_guard<std::mutex> lk(b->eventMutex);
+					if (!b->lastError.empty())
+						{1} = ::String(b->lastError.c_str());
+				}
+			', bridgeRaw, errStr);
+			onEncounteredError.dispatch(errStr);
+		}
+	}
+
+	@:noCompletion
+	private function handleFormatSetup(bridgeRaw:RawPointer<cpp.Void>):Void
+	{
+		var w:UInt32 = 0;
+		var h:UInt32 = 0;
+		var dirty:Bool = false;
+		untyped __cpp__('
+			{
+				::HxvlcNativeBridge *b = static_cast<::HxvlcNativeBridge *>({0});
+				std::lock_guard<std::mutex> lk(b->frameMutex);
+				{1} = b->formatWidth;
+				{2} = b->formatHeight;
+				{3} = b->formatDirty;
+				b->formatDirty = false;
+			}
+		', bridgeRaw, w, h, dirty);
+
+		if (!dirty || w == 0 || h == 0)
+			return;
+
+		textureWidth = w;
+		textureHeight = h;
+
+		final sizeMismatch:Bool = bitmapData != null && (bitmapData.width != textureWidth || bitmapData.height != textureHeight);
+		final textureMismatch:Bool = bitmapData != null && bitmapData.__texture != null && !useTexture;
+		final imageMismatch:Bool = bitmapData != null && bitmapData.image != null && useTexture;
+
+		if (bitmapData == null || sizeMismatch || textureMismatch || imageMismatch)
+		{
+			if (bitmapData != null)
+			{
+				if (bitmapData.__texture != null)
+					bitmapData.__texture.dispose();
+
+				bitmapData.dispose();
+			}
+
+			@:nullSafety(Off)
+			@:privateAccess
+			{
+				if (useTexture && Lib.current.stage != null && Lib.current.stage.context3D != null)
+				{
+					final bmp:BitmapData = new BitmapData(0, 0, true, 0);
+					bmp.rect.setTo(0, 0, textureWidth, textureHeight);
+					bmp.__resize(textureWidth, textureHeight);
+					// Allocate empty GPU texture immediately (NULL initial data, zero FBO) just like hxvlc 1.8.2;
+					// first decoded pixels will be streamed via glTexSubImage2D on frameReady.
+					bmp.__texture = new VideoTexture(Lib.current.stage.context3D, bmp, false, null);
+					bmp.__textureContext = bmp.__texture.__textureContext;
+					bmp.__surface = null;
+					bmp.__isValid = true;
+					bitmapData = bmp;
+				}
+				else
+				{
+					if (useTexture)
+						trace('Unable to utilize GPU texture, resorting to CPU-based image rendering.');
+
+					bitmapData = new BitmapData(textureWidth, textureHeight, true, 0);
+				}
+			}
+
+			if (isValid() && onFormatSetup != null)
+				onFormatSetup.dispatch();
+		}
+	}
+
+	@:noCompletion
+	private function pollFrameUpload(bridgeRaw:RawPointer<cpp.Void>):Bool
+	{
+		if (bitmapData == null || (!__renderable && !forceRendering))
+			return false;
+
+		var uploaded:Bool = false;
+		untyped __cpp__('
+			{
+				::HxvlcNativeBridge *b = static_cast<::HxvlcNativeBridge *>({0});
+				std::shared_ptr<::HxvlcFrameBuffer> frame;
+				{
+					std::lock_guard<std::mutex> lk(b->frameMutex);
+					if (b->frameReady && b->readyBuf && b->readBuf)
+					{
+						std::swap(b->readBuf, b->readyBuf);
+						b->frameReady = false;
+						frame = b->readBuf;
+					}
+				}
+				if (frame && frame->data && frame->size > 0)
+				{
+					{1} = this->uploadNativeFrame(frame->data, static_cast<int>(frame->size), frame->width, frame->height);
+				}
+			}
+		', bridgeRaw, uploaded);
+		return uploaded;
+	}
+
+	@:keep
+	@:noCompletion
+	@:noDebug
+	@:unreflective
+	private function uploadNativeFrame(ptr:RawPointer<UInt8>, byteSize:Int, w:UInt32, h:UInt32):Bool
+	{
+		if (bitmapData == null || ptr == null || byteSize <= 0 || bitmapData.width != w || bitmapData.height != h)
+			return false;
+
+		if (uploadBytesData == null)
+			uploadBytesData = new BytesData();
+
+		uploadBytesData.setUnmanagedData(cast ptr, byteSize);
+
+		if (uploadBytes == null || uploadView == null)
+		{
+			uploadBytes = Bytes.ofData(uploadBytesData);
+			uploadView = UInt8Array.fromBytes(uploadBytes);
+		}
+		else
+		{
+			uploadBytes.length = byteSize;
+			final viewBase:lime.utils.ArrayBufferView = uploadView;
+			viewBase.byteLength = byteSize;
+			viewBase.length = byteSize;
+		}
+
+		if (bitmapData.__texture != null && uploadView != null)
+			cast(bitmapData.__texture, VideoTexture).uploadFromTypedArray(uploadView);
+		else if (bitmapData.image != null && uploadBytes != null)
+			bitmapData.setPixels(bitmapData.rect, uploadBytes);
+
+		uploadBytesData.setUnmanagedData(Pointer.fromRaw(untyped __cpp__('(unsigned char *)0')), 0);
+
+		if (__renderable)
+			__setRenderDirty();
+
+		return true;
+	}
+
+	@:noCompletion
+	private function dispatchPendingESEvents(bridgeRaw:RawPointer<cpp.Void>):Void
+	{
+		untyped __cpp__('
+			{
+				::HxvlcNativeBridge *b = static_cast<::HxvlcNativeBridge *>({0});
+				std::vector<::HxvlcEsEvent> localEvents;
+				{
+					std::lock_guard<std::mutex> lk(b->eventMutex);
+					localEvents.swap(b->esEvents);
+				}
+				for (const auto &ev : localEvents)
+				{
+					if (!this->isValid())
+						break;
+					this->dispatchSingleESEvent(ev.kind, ev.type, ev.id);
+				}
+			}
+		', bridgeRaw);
+	}
+
+	@:keep
+	@:noCompletion
+	@:noDebug
+	@:unreflective
+	private function dispatchSingleESEvent(kind:Int, esType:Int, esId:Int):Void
+	{
+		switch (kind)
+		{
+			case 0:
+				if (onESAdded != null)
+					onESAdded.dispatch(esType, esId);
+			case 1:
+				if (onESDeleted != null)
+					onESDeleted.dispatch(esType, esId);
+			case 2:
+				if (onESSelected != null)
+					onESSelected.dispatch(esType, esId);
+			default:
+		}
 	}
 
 	@:noCompletion
@@ -1488,229 +2218,78 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	@:noDebug
 	@:unreflective
-	private function videoLock(planes:RawPointer<RawPointer<Void>>):RawPointer<Void>
-	{
-		textureMutex.acquire();
-
-		if (texturePlanes != null)
-			planes[0] = untyped texturePlanes.getBase().getBase();
-
-		return untyped nullptr;
-	}
-
-	@:keep
-	@:noCompletion
-	@:noDebug
-	@:unreflective
-	private function videoUnlock(planes:VoidStarConstStar):Void
-	{
-		textureMutex.release();
-	}
-
-	@:keep
-	@:noCompletion
-	@:noDebug
-	@:unreflective
-	private function videoDisplay(picture:RawPointer<Void>):Void
-	{
-		if (_closing || _disposed)
-			return;
-
-		if (__renderable || forceRendering)
-		{
-			videoFramePending = true;
-
-			if (stage == null)
-				MainLoop.runInMainThread(uploadPendingFrame);
-		}
-	}
-
-	@:keep
-	@:noCompletion
-	@:noDebug
-	@:unreflective
-	private function videoFormatSetup(chroma:CastCharStar, width:RawPointer<UInt32>, height:RawPointer<UInt32>, pitches:RawPointer<UInt32>,
-			lines:RawPointer<UInt32>):Int
-	{
-		if (_closing || _disposed)
-			return 0;
-
-		textureMutex.acquire();
-
-		Stdlib.nativeMemcpy(untyped chroma, untyped cpp.CastCharStar.fromString('RV32'), 4);
-
-		final originalWidth:UInt32 = width[0];
-		final originalHeight:UInt32 = height[0];
-
-		// The width and height passed from VLC are the buffer size rather than
-		// the correct video display size, and may be the next multiple of 32
-		// up from the original dimension, e.g. 1080 would become 1088. VLC 4.0
-		// will pass the correct display size in *(width+1) and *(height+1) but
-		// for now we need to calculate it ourselves.
-		if (!calculateVideoSize(Pointer.fromRaw(width), Pointer.fromRaw(height)))
-		{
-			width[0] = originalWidth;
-			height[0] = originalHeight;
-		}
-
-		textureWidth = width[0];
-		textureHeight = height[0];
-
-		if (texturePlanes == null)
-			texturePlanes = new BytesData();
-
-		final byteSize:Int = textureWidth * textureHeight * 4;
-		if (texturePlanes.length != byteSize)
-			texturePlanes.resize(byteSize);
-
-		texturePlanesBytes = Bytes.ofData(texturePlanes);
-		texturePlanesArray = UInt8Array.fromBytes(texturePlanesBytes);
-		videoFramePending = false;
-
-		pitches[0] = textureWidth * 4;
-		lines[0] = textureHeight;
-
-		textureMutex.release();
-
-		MainLoop.runInMainThread(function():Void
-		{
-			if (!isValid())
-				return;
-
-			var dispatchFormat:Bool = false;
-			var dispatchDisplay:Bool = false;
-
-			textureMutex.acquire();
-
-			final sizeMismatch:Bool = bitmapData != null && (bitmapData.width != textureWidth || bitmapData.height != textureHeight);
-			final textureMismatch:Bool = bitmapData != null && bitmapData.__texture != null && !useTexture;
-			final imageMismatch:Bool = bitmapData != null && bitmapData.image != null && useTexture;
-
-			if (bitmapData == null || sizeMismatch || textureMismatch || imageMismatch)
-			{
-				if (bitmapData != null)
-				{
-					if (bitmapData.__texture != null)
-						bitmapData.__texture.dispose();
-
-					bitmapData.dispose();
-				}
-
-				@:nullSafety(Off)
-				@:privateAccess
-				{
-					if (useTexture && Lib.current.stage != null && Lib.current.stage.context3D != null)
-					{
-						final bmp:BitmapData = new BitmapData(0, 0, true, 0);
-						bmp.rect.setTo(0, 0, textureWidth, textureHeight);
-						bmp.__resize(textureWidth, textureHeight);
-						bmp.__texture = new VideoTexture(Lib.current.stage.context3D, bmp, false, texturePlanesArray);
-						bmp.__textureContext = bmp.__texture.__textureContext;
-						bmp.__surface = null;
-						bmp.__isValid = true;
-						bitmapData = bmp;
-
-						if (videoFramePending)
-						{
-							videoFramePending = false;
-
-							if (__renderable)
-								__setRenderDirty();
-
-							dispatchDisplay = true;
-						}
-					}
-					else
-					{
-						if (useTexture)
-							trace('Unable to utilize GPU texture, resorting to CPU-based image rendering.');
-
-						bitmapData = new BitmapData(textureWidth, textureHeight, true, 0);
-
-						if (videoFramePending && texturePlanesBytes != null)
-						{
-							if (bitmapData.image != null)
-								bitmapData.setPixels(bitmapData.rect, texturePlanesBytes);
-
-							videoFramePending = false;
-
-							if (__renderable)
-								__setRenderDirty();
-
-							dispatchDisplay = true;
-						}
-					}
-				}
-
-				dispatchFormat = true;
-			}
-
-			textureMutex.release();
-
-			if (dispatchFormat && isValid() && onFormatSetup != null)
-				onFormatSetup.dispatch();
-
-			if (dispatchDisplay && isValid() && onDisplay != null)
-				onDisplay.dispatch();
-		});
-
-		return 1;
-	}
-
-	@:keep
-	@:noCompletion
-	@:noDebug
-	@:unreflective
 	private function audioPlay(samples:RawPointer<UInt8>, count:UInt32, pts:Int64):Void
 	{
 		#if lime_openal
 		if (_closing)
 			return;
 
-		if (alSource != null && alBufferPool != null && alQueuedBuffers != null)
+		alMutex.acquire();
+
+		if (_closing || alSource == null || alBufferPool == null || alQueuedBuffers == null)
 		{
-			alMutex.acquire();
-
-			if (_closing || alSource == null || alBufferPool == null || alQueuedBuffers == null)
-			{
-				alMutex.release();
-				return;
-			}
-
-			final processed:Int = AL.getSourcei(alSource, AL.BUFFERS_PROCESSED);
-			if (processed > 0)
-			{
-				for (alBuffer in AL.sourceUnqueueBuffers(alSource, processed))
-					alBufferPool.push(alBuffer);
-
-				alQueuedBuffers.splice(0, processed);
-			}
-
-			var alBuffer:Null<ALBuffer> = alBufferPool.shift();
-			if (alBuffer == null)
-				alBuffer = AL.createBuffer();
-
-			if (alBuffer == null)
-			{
-				alMutex.release();
-				return;
-			}
-
-			if (alSamples == null)
-				alSamples = new BytesData();
-
-			alSamples.setUnmanagedData(cast samples, count);
-
-			AL.bufferData(alBuffer, alFormat, UInt8Array.fromBytes(Bytes.ofData(alSamples)), alSamples.length * alFrameSize, alSampleRate);
-
-			AL.sourceQueueBuffer(alSource, alBuffer);
-			alQueuedBuffers.push(alBuffer);
-
-			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PLAYING)
-				AL.sourcePlay(alSource);
-
 			alMutex.release();
+			return;
 		}
+
+		final byteLen:Int = count * alFrameSize;
+		if (byteLen <= 0)
+		{
+			alMutex.release();
+			return;
+		}
+
+		final processed:Int = AL.getSourcei(alSource, AL.BUFFERS_PROCESSED);
+		if (processed > 0)
+		{
+			for (alBuffer in AL.sourceUnqueueBuffers(alSource, processed))
+				alBufferPool.push(alBuffer);
+
+			alQueuedBuffers.splice(0, processed);
+		}
+
+		var alBuffer:Null<ALBuffer> = alBufferPool.shift();
+		if (alBuffer == null)
+			alBuffer = AL.createBuffer();
+
+		if (alBuffer == null)
+		{
+			alMutex.release();
+			return;
+		}
+
+		if (alSamples == null)
+			alSamples = new BytesData();
+
+		alSamples.setUnmanagedData(cast samples, byteLen);
+
+		var samplesView:UInt8Array;
+		if (alSamplesBytes == null || alSamplesView == null)
+		{
+			alSamplesBytes = Bytes.ofData(alSamples);
+			samplesView = UInt8Array.fromBytes(alSamplesBytes);
+			alSamplesView = samplesView;
+		}
+		else
+		{
+			alSamplesBytes.length = byteLen;
+			samplesView = alSamplesView;
+			final viewBase:lime.utils.ArrayBufferView = samplesView;
+			viewBase.byteLength = byteLen;
+			viewBase.length = byteLen;
+		}
+
+		AL.bufferData(alBuffer, alFormat, samplesView, byteLen, alSampleRate);
+
+		alSamples.setUnmanagedData(Pointer.fromRaw(untyped __cpp__('(unsigned char *)0')), 0);
+
+		AL.sourceQueueBuffer(alSource, alBuffer);
+		alQueuedBuffers.push(alBuffer);
+
+		if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PLAYING)
+			AL.sourcePlay(alSource);
+
+		alMutex.release();
 		#end
 	}
 
@@ -1721,15 +2300,12 @@ class Video extends openfl.display.Bitmap
 	private function audioResume(pts:Int64):Void
 	{
 		#if lime_openal
-		if (alSource != null)
-		{
-			alMutex.acquire();
+		alMutex.acquire();
 
-			if (alSource != null && AL.getSourcei(alSource, AL.SOURCE_STATE) == AL.PAUSED)
-				AL.sourcePlay(alSource);
+		if (!_closing && alSource != null && AL.getSourcei(alSource, AL.SOURCE_STATE) == AL.PAUSED)
+			AL.sourcePlay(alSource);
 
-			alMutex.release();
-		}
+		alMutex.release();
 		#end
 	}
 
@@ -1740,15 +2316,12 @@ class Video extends openfl.display.Bitmap
 	private function audioPause(pts:Int64):Void
 	{
 		#if lime_openal
-		if (alSource != null)
-		{
-			alMutex.acquire();
+		alMutex.acquire();
 
-			if (alSource != null && AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PAUSED)
-				AL.sourcePause(alSource);
+		if (!_closing && alSource != null && AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.PAUSED)
+			AL.sourcePause(alSource);
 
-			alMutex.release();
-		}
+		alMutex.release();
 		#end
 	}
 
@@ -1759,31 +2332,28 @@ class Video extends openfl.display.Bitmap
 	private function audioFlush(pts:Int64):Void
 	{
 		#if lime_openal
-		if (alSource != null)
+		alMutex.acquire();
+
+		if (!_closing && alSource != null)
 		{
-			alMutex.acquire();
+			if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
+				AL.sourceStop(alSource);
 
-			if (alSource != null)
+			if (alBufferPool != null)
 			{
-				if (AL.getSourcei(alSource, AL.SOURCE_STATE) != AL.STOPPED)
-					AL.sourceStop(alSource);
-
-				if (alBufferPool != null)
+				final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
+				if (queued > 0)
 				{
-					final queued:Int = AL.getSourcei(alSource, AL.BUFFERS_QUEUED);
-					if (queued > 0)
-					{
-						for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
-							alBufferPool.push(alBuffer);
-					}
+					for (alBuffer in AL.sourceUnqueueBuffers(alSource, queued))
+						alBufferPool.push(alBuffer);
 				}
-
-				if (alQueuedBuffers != null)
-					alQueuedBuffers.resize(0);
 			}
 
-			alMutex.release();
+			if (alQueuedBuffers != null)
+				alQueuedBuffers.resize(0);
 		}
+
+		alMutex.release();
 		#end
 	}
 
@@ -1795,6 +2365,26 @@ class Video extends openfl.display.Bitmap
 	{
 		#if lime_openal
 		alMutex.acquire();
+
+		if (_closing)
+		{
+			alMutex.release();
+			return 1;
+		}
+
+		// Lazily initialize OpenAL resources off the main thread only when the media actually has an audio track.
+		if (alSource == null)
+		{
+			alSource = AL.createSource();
+			if (alSource != null)
+				AL.sourcef(alSource, AL.GAIN, _pendingVolume);
+		}
+
+		if (alBufferPool == null)
+			alBufferPool = AL.genBuffers(MAX_AUDIO_BUFFER_COUNT);
+
+		if (alQueuedBuffers == null)
+			alQueuedBuffers = [];
 
 		alSampleRate = rate[0];
 
@@ -1857,151 +2447,6 @@ class Video extends openfl.display.Bitmap
 	@:unreflective
 	private function audioSetVolume(volume:Single, mute:Bool):Void {}
 
-	@:keep
-	@:noCompletion
-	@:noDebug
-	@:unreflective
-	private function eventManagerCallbacks(p_event:RawConstPointer<LibVLC_Event_T>):Void
-	{
-		switch (p_event[0].type)
-		{
-			case event if (event == LibVLC_MediaPlayerOpening):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onOpening != null)
-						onOpening.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerPlaying):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onPlaying != null)
-						onPlaying.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerStopped):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onStopped != null)
-						onStopped.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerPaused):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onPaused != null)
-						onPaused.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerEndReached):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onEndReached != null)
-						onEndReached.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerEncounteredError):
-				final errmsg:String = LibVLC.errmsg();
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onEncounteredError != null)
-					{
-						if (errmsg != null && errmsg.length > 0)
-							onEncounteredError.dispatch(errmsg);
-						else
-							onEncounteredError.dispatch('Unknown error');
-					}
-				});
-			case event if (event == LibVLC_MediaPlayerESAdded):
-				final iType:LibVLC_Track_Type = untyped __cpp__('{0}.u.media_player_es_changed.i_type', p_event[0]);
-				final iID:Int = untyped __cpp__('{0}.u.media_player_es_changed.i_id', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onESAdded != null)
-						onESAdded.dispatch((iType : Int), iID);
-				});
-			case event if (event == LibVLC_MediaPlayerESDeleted):
-				final iType:LibVLC_Track_Type = untyped __cpp__('{0}.u.media_player_es_changed.i_type', p_event[0]);
-				final iID:Int = untyped __cpp__('{0}.u.media_player_es_changed.i_id', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onESDeleted != null)
-						onESDeleted.dispatch((iType : Int), iID);
-				});
-			case event if (event == LibVLC_MediaPlayerESSelected):
-				final iType:LibVLC_Track_Type = untyped __cpp__('{0}.u.media_player_es_changed.i_type', p_event[0]);
-				final iID:Int = untyped __cpp__('{0}.u.media_player_es_changed.i_id', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onESSelected != null)
-						onESSelected.dispatch((iType : Int), iID);
-				});
-			case event if (event == LibVLC_MediaPlayerCorked):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onCorked != null)
-						onCorked.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerUncorked):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onUncorked != null)
-						onUncorked.dispatch();
-				});
-			case event if (event == LibVLC_MediaPlayerTimeChanged):
-				final newTime:Int64 = untyped __cpp__('{0}.u.media_player_time_changed.new_time', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onTimeChanged != null)
-						onTimeChanged.dispatch(newTime);
-				});
-			case event if (event == LibVLC_MediaPlayerPositionChanged):
-				final newPosition:Single = untyped __cpp__('{0}.u.media_player_position_changed.new_position', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onPositionChanged != null)
-						onPositionChanged.dispatch(newPosition);
-				});
-			case event if (event == LibVLC_MediaPlayerLengthChanged):
-				final newLength:Int64 = untyped __cpp__('{0}.u.media_player_length_changed.new_length', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onLengthChanged != null)
-						onLengthChanged.dispatch(newLength);
-				});
-			case event if (event == LibVLC_MediaPlayerChapterChanged):
-				final newChapter:Int = untyped __cpp__('{0}.u.media_player_chapter_changed.new_chapter', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onChapterChanged != null)
-						onChapterChanged.dispatch(newChapter);
-				});
-			case event if (event == LibVLC_MediaPlayerMediaChanged):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onMediaChanged != null)
-						onMediaChanged.dispatch();
-				});
-			case event if (event == LibVLC_MediaParsedChanged):
-				final newStatus:Int = untyped __cpp__('{0}.u.media_parsed_changed.new_status', p_event[0]);
-
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onMediaParsedChanged != null)
-						onMediaParsedChanged.dispatch(newStatus);
-				});
-			case event if (event == LibVLC_MediaMetaChanged):
-				MainLoop.runInMainThread(function():Void
-				{
-					if (isValid() && onMediaMetaChanged != null)
-						onMediaMetaChanged.dispatch();
-				});
-		}
-	}
-
 	@:noCompletion
 	@:noDebug
 	@:unreflective
@@ -2052,44 +2497,26 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	@:noDebug
 	@:unreflective
-	private function setupVideo():Void
+	private function setupVideo(bridgeRaw:RawPointer<cpp.Void>):Void
 	{
 		if (mediaPlayer == null)
 			return;
 
-		final callbackContext:RawPointer<cpp.Void> = retainNativeCallbackPin();
-
-		LibVLC.video_set_callbacks(mediaPlayer.raw, untyped __cpp__('video_lock'), untyped __cpp__('video_unlock'), untyped __cpp__('video_display'),
-			callbackContext);
-		LibVLC.video_set_format_callbacks(mediaPlayer.raw, untyped __cpp__('video_format_setup'), untyped NULL);
+		LibVLC.video_set_callbacks(mediaPlayer.raw, untyped __cpp__('::hxvlc_video_lock'), untyped __cpp__('::hxvlc_video_unlock'),
+			untyped __cpp__('::hxvlc_video_display'), bridgeRaw);
+		LibVLC.video_set_format_callbacks(mediaPlayer.raw, untyped __cpp__('::hxvlc_video_format_setup'), untyped NULL);
 	}
 
 	@:noCompletion
 	@:noDebug
 	@:unreflective
-	private function setupAudio():Void
+	private function setupAudio(bridgeRaw:RawPointer<cpp.Void>):Void
 	{
 		if (mediaPlayer == null)
 			return;
 
-		final callbackContext:RawPointer<cpp.Void> = retainNativeCallbackPin();
-
-		#if lime_openal
-		if (alSource == null)
-		{
-			alSource = AL.createSource();
-			AL.sourcef(alSource, AL.GAIN, _pendingVolume);
-		}
-
-		if (alBufferPool == null)
-			alBufferPool = AL.genBuffers(MAX_AUDIO_BUFFER_COUNT);
-
-		if (alQueuedBuffers == null)
-			alQueuedBuffers = [];
-		#end
-
 		LibVLC.audio_set_callbacks(mediaPlayer.raw, untyped __cpp__('audio_play'), untyped __cpp__('audio_pause'), untyped __cpp__('audio_resume'),
-			untyped __cpp__('audio_flush'), untyped NULL, callbackContext);
+			untyped __cpp__('audio_flush'), untyped NULL, bridgeRaw);
 		LibVLC.audio_set_volume_callback(mediaPlayer.raw, untyped __cpp__('audio_set_volume'));
 		LibVLC.audio_set_format_callbacks(mediaPlayer.raw, untyped __cpp__('audio_setup'), untyped NULL);
 	}
@@ -2097,32 +2524,30 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	@:noDebug
 	@:unreflective
-	private function setupEvents():Void
+	private function setupEvents(bridgeRaw:RawPointer<cpp.Void>):Void
 	{
 		if (mediaPlayer != null)
 		{
-			retainNativeCallbackPin();
-
 			final eventManager:Pointer<LibVLC_Event_Manager_T> = Pointer.fromRaw(LibVLC.media_player_event_manager(mediaPlayer.raw));
 
 			if (eventManager != null)
 			{
-				addEvent(eventManager, LibVLC_MediaPlayerOpening);
-				addEvent(eventManager, LibVLC_MediaPlayerPlaying);
-				addEvent(eventManager, LibVLC_MediaPlayerStopped);
-				addEvent(eventManager, LibVLC_MediaPlayerPaused);
-				addEvent(eventManager, LibVLC_MediaPlayerEndReached);
-				addEvent(eventManager, LibVLC_MediaPlayerEncounteredError);
-				addEvent(eventManager, LibVLC_MediaPlayerMediaChanged);
-				addEvent(eventManager, LibVLC_MediaPlayerESAdded);
-				addEvent(eventManager, LibVLC_MediaPlayerESDeleted);
-				addEvent(eventManager, LibVLC_MediaPlayerESSelected);
-				addEvent(eventManager, LibVLC_MediaPlayerCorked);
-				addEvent(eventManager, LibVLC_MediaPlayerUncorked);
-				addEvent(eventManager, LibVLC_MediaPlayerTimeChanged);
-				addEvent(eventManager, LibVLC_MediaPlayerPositionChanged);
-				addEvent(eventManager, LibVLC_MediaPlayerLengthChanged);
-				addEvent(eventManager, LibVLC_MediaPlayerChapterChanged);
+				addEvent(eventManager, LibVLC_MediaPlayerOpening, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerPlaying, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerStopped, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerPaused, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerEndReached, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerEncounteredError, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerMediaChanged, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerESAdded, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerESDeleted, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerESSelected, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerCorked, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerUncorked, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerTimeChanged, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerPositionChanged, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerLengthChanged, bridgeRaw);
+				addEvent(eventManager, LibVLC_MediaPlayerChapterChanged, bridgeRaw);
 			}
 			else
 				trace('Unable to initialize the LibVLC media player event manager.');
@@ -2132,75 +2557,9 @@ class Video extends openfl.display.Bitmap
 	@:noCompletion
 	@:noDebug
 	@:unreflective
-	private function addEvent(eventManager:Pointer<LibVLC_Event_Manager_T>, type:Int):Void
+	private function addEvent(eventManager:Pointer<LibVLC_Event_Manager_T>, type:Int, bridgeRaw:RawPointer<cpp.Void>):Void
 	{
-		if (LibVLC.event_attach(eventManager.raw, type, untyped __cpp__('event_manager_callbacks'), _novaNativeCallbackContext) != 0)
+		if (LibVLC.event_attach(eventManager.raw, type, untyped __cpp__('::hxvlc_event_callback'), bridgeRaw) != 0)
 			trace('Failed to attach event (${LibVLC.event_type_name(type)})');
-	}
-
-	/**
-	 * @see https://github.com/obsproject/obs-studio/blob/5d1f0efc43c64c25f5edd4101bc1f0013bcacb60/plugins/vlc-video/vlc-video-source.c#L385
-	 */
-	@:noCompletion
-	@:noDebug
-	@:unreflective
-	private function calculateVideoSize(width:Pointer<UInt32>, height:Pointer<UInt32>):Bool
-	{
-		if (mediaPlayer != null)
-		{
-			final currentMediaItem:Pointer<LibVLC_Media_T> = Pointer.fromRaw(LibVLC.media_player_get_media(mediaPlayer.raw));
-
-			if (currentMediaItem != null)
-			{
-				final tracks:RawPointer<RawPointer<LibVLC_Media_Track_T>> = untyped nullptr;
-
-				final count:UInt32 = LibVLC.media_tracks_get(currentMediaItem.raw, Pointer.addressOf(tracks).raw);
-
-				for (i in 0...count)
-				{
-					final track:RawPointer<LibVLC_Media_Track_T> = tracks[i];
-
-					if (track[0].i_type != LibVLC_Track_Video || LibVLC.video_get_track(mediaPlayer.raw) != track[0].i_id)
-						continue;
-
-					var trackWidth:UInt32 = track[0].video[0].i_width;
-					var trackHeight:UInt32 = track[0].video[0].i_height;
-
-					if (trackWidth == 0 || trackHeight == 0)
-						break;
-
-					final trackSarNum:UInt32 = track[0].video[0].i_sar_num;
-					final trackSarDen:UInt32 = track[0].video[0].i_sar_den;
-
-					if (trackSarNum > 0 && trackSarDen > 0)
-					{
-						trackWidth = Math.floor(trackWidth / trackSarDen) * trackSarNum + Math.floor((trackWidth % trackSarDen) * trackSarNum / trackSarDen);
-					}
-
-					if (track[0].video[0].i_orientation == LibVLC_Video_Orient_Right_Bottom)
-					{
-						width[0] = trackHeight;
-						height[0] = trackWidth;
-					}
-					else
-					{
-						width[0] = trackWidth;
-						height[0] = trackHeight;
-					}
-
-					LibVLC.media_tracks_release(tracks, count);
-
-					LibVLC.media_release(currentMediaItem.raw);
-
-					return true;
-				}
-
-				LibVLC.media_tracks_release(tracks, count);
-
-				LibVLC.media_release(currentMediaItem.raw);
-			}
-		}
-
-		return false;
 	}
 }
