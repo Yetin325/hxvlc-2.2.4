@@ -130,6 +130,8 @@ struct HxvlcNativeBridge
 	std::shared_ptr<HxvlcFrameBuffer> lockedBuf;
 	unsigned formatWidth = 0;
 	unsigned formatHeight = 0;
+	std::atomic<unsigned> maxOutputWidth{0};
+	std::atomic<unsigned> maxOutputHeight{0};
 	bool formatDirty = false;
 	bool frameReady = false;
 
@@ -167,6 +169,15 @@ static inline void hxvlc_bridge_set_mp(void *handle, libvlc_media_player_t *mp)
 	auto &bridge = *static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
 	std::lock_guard<std::mutex> lk(bridge->frameMutex);
 	bridge->mp = mp;
+}
+
+static inline void hxvlc_bridge_set_max_size(void *handle, unsigned maxW, unsigned maxH)
+{
+	if (!handle)
+		return;
+	auto &bridge = *static_cast<std::shared_ptr<HxvlcNativeBridge> *>(handle);
+	bridge->maxOutputWidth.store(maxW, std::memory_order_release);
+	bridge->maxOutputHeight.store(maxH, std::memory_order_release);
 }
 
 static inline void hxvlc_bridge_clear_frame(void *handle)
@@ -366,6 +377,24 @@ static unsigned hxvlc_video_format_setup(void **opaque, char *chroma, unsigned *
 
 	if (w == 0 || h == 0)
 		return 0;
+
+	unsigned maxW = bridge->maxOutputWidth.load(std::memory_order_acquire);
+	unsigned maxH = bridge->maxOutputHeight.load(std::memory_order_acquire);
+	if ((maxW > 0 && w > maxW) || (maxH > 0 && h > maxH))
+	{
+		double sx = (maxW > 0) ? (static_cast<double>(maxW) / static_cast<double>(w)) : 1.0;
+		double sy = (maxH > 0) ? (static_cast<double>(maxH) / static_cast<double>(h)) : 1.0;
+		double sc = sx < sy ? sx : sy;
+		if (sc < 1.0 && sc > 0.0)
+		{
+			unsigned nw = static_cast<unsigned>(static_cast<double>(w) * sc + 0.5);
+			unsigned nh = static_cast<unsigned>(static_cast<double>(h) * sc + 0.5);
+			nw = (nw >= 16) ? (nw & ~1u) : 16;
+			nh = (nh >= 16) ? (nh & ~1u) : 16;
+			w = nw;
+			h = nh;
+		}
+	}
 
 	*width = w;
 	*height = h;
@@ -718,6 +747,10 @@ class Video extends openfl.display.Bitmap
 	/** Forces rendering of the bitmapData within this bitmap. */
 	public var forceRendering:Bool = false;
 
+	/** Optional max decoded video width/height (`0` = native resolution) to reduce GL upload bandwidth on background videos. */
+	public var maxVideoWidth:Int = 0;
+	public var maxVideoHeight:Int = 0;
+
 	/** The media resource locator (MRL). */
 	public var mrl(get, never):Null<String>;
 
@@ -1056,6 +1089,12 @@ class Video extends openfl.display.Bitmap
 			return false;
 
 		final bridgeRaw:RawPointer<cpp.Void> = ensureNativeBridge();
+		if (_nativeBridgeHandle != null)
+		{
+			final capW:UInt32 = maxVideoWidth > 0 ? maxVideoWidth : 0;
+			final capH:UInt32 = maxVideoHeight > 0 ? maxVideoHeight : 0;
+			untyped __cpp__('::hxvlc_bridge_set_max_size({0}, {1}, {2})', _nativeBridgeHandle, capW, capH);
+		}
 
 		if (!_appUpdateAttached && Lib.application != null)
 		{
@@ -1190,6 +1229,12 @@ class Video extends openfl.display.Bitmap
 				if (eventManager != null)
 				{
 					final bridgeRaw:RawPointer<cpp.Void> = ensureNativeBridge();
+		if (_nativeBridgeHandle != null)
+		{
+			final capW:UInt32 = maxVideoWidth > 0 ? maxVideoWidth : 0;
+			final capH:UInt32 = maxVideoHeight > 0 ? maxVideoHeight : 0;
+			untyped __cpp__('::hxvlc_bridge_set_max_size({0}, {1}, {2})', _nativeBridgeHandle, capW, capH);
+		}
 					addEvent(eventManager, LibVLC_MediaParsedChanged, bridgeRaw);
 					addEvent(eventManager, LibVLC_MediaMetaChanged, bridgeRaw);
 				}
