@@ -919,6 +919,9 @@ class Video extends openfl.display.Bitmap
 	private var _appUpdateAttached:Bool = false;
 
 	@:noCompletion
+	private var _audioSetupDone:Bool = false;
+
+	@:noCompletion
 	private var textureWidth:UInt32 = 0;
 
 	@:noCompletion
@@ -1083,6 +1086,19 @@ class Video extends openfl.display.Bitmap
 	}
 
 	@:noCompletion
+	private static function hasNoAudioOption(?options:Array<String>):Bool
+	{
+		if (options == null)
+			return false;
+		for (opt in options)
+		{
+			if (opt == ':no-audio' || opt == '--no-audio')
+				return true;
+		}
+		return false;
+	}
+
+	@:noCompletion
 	private function loadUnlocked(location:hxvlc.util.Location, ?options:Array<String>):Bool
 	{
 		if (Handle.instance == null)
@@ -1136,6 +1152,8 @@ class Video extends openfl.display.Bitmap
 		else
 			return false;
 
+		final noAudio:Bool = hasNoAudioOption(options);
+
 		if (mediaPlayer == null)
 		{
 			mediaPlayer = Pointer.fromRaw(LibVLC.media_player_new(Handle.instance.raw));
@@ -1143,12 +1161,21 @@ class Video extends openfl.display.Bitmap
 			if (mediaPlayer != null)
 			{
 				untyped __cpp__('::hxvlc_bridge_set_mp({0}, {1})', _nativeBridgeHandle, mediaPlayer.raw);
-				setupAudio(bridgeRaw);
+				if (!noAudio)
+				{
+					setupAudio(bridgeRaw);
+					_audioSetupDone = true;
+				}
 				setupVideo(bridgeRaw);
 				setupEvents(bridgeRaw);
 			}
 			else
 				trace('Unable to initialize the LibVLC media player.');
+		}
+		else if (!noAudio && !_audioSetupDone)
+		{
+			setupAudio(bridgeRaw);
+			_audioSetupDone = true;
 		}
 
 		if (mediaItem != null)
@@ -1511,6 +1538,7 @@ class Video extends openfl.display.Bitmap
 
 		textureWidth = 0;
 		textureHeight = 0;
+		_audioSetupDone = false;
 		if (uploadBytesData != null)
 			uploadBytesData.setUnmanagedData(Pointer.fromRaw(untyped __cpp__('(unsigned char *)0')), 0);
 		uploadBytesData = null;
